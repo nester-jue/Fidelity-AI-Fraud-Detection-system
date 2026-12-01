@@ -11,13 +11,24 @@ import {
 import { api } from '../../api/apiClient';
 
 function Card({ icon: Icon, title, value, colorCls, sub }) {
+  // Render only a safe scalar; never render an object/array child (React throws
+  // "Objects are not valid as a React child"). Nothing is invented: null -> '—'.
+  const safe = (v) => {
+    if (v === null || v === undefined || v === '') return '—';
+    if (typeof v === 'object') {
+      // pull a numeric total if present; otherwise show '—', never render an object
+      if (typeof v.total === 'number') return v.total;
+      return '—';
+    }
+    return v;
+  };
   return (
     <div className={`bg-white border border-slate-200 rounded-2xl p-5 border-t-4 ${colorCls}`}>
       <div className="flex justify-between items-center mb-1">
         <p className="text-[10px] font-extrabold uppercase tracking-wider text-slate-500">{title}</p>
         <Icon className="w-5 h-5 text-slate-400" />
       </div>
-      <p className="text-2xl font-extrabold text-slate-900 mt-1">{value}</p>
+      <p className="text-2xl font-extrabold text-slate-900 mt-1">{safe(value)}</p>
       {sub && <p className="text-[11px] text-slate-500 font-semibold mt-1">{sub}</p>}
     </div>
   );
@@ -48,7 +59,7 @@ function UsersTab() {
     </span>
   );
   const roleBadge = (role) => (
-    <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-blue-100 text-blue-700">{role}</span>
+    <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-[#FCEBED] text-[#8B0000]">{role}</span>
   );
 
   return (
@@ -115,7 +126,7 @@ function RolesPermissionsTab() {
       <h3 className="text-sm font-extrabold text-slate-900 uppercase tracking-wider">Role Matrix & Departmental Access</h3>
       <div className="grid grid-cols-1 md:grid-cols-3 lg:grid-cols-6 gap-4">
         {Object.entries(permsByRole).map(([role, users]) => (
-          <div key={role} className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden border-t-4 border-t-blue-600">
+          <div key={role} className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden border-t-4 border-t-[#C8102E]">
             <div className="px-4 py-3 border-b border-slate-200 bg-slate-50"><span className="text-xs font-extrabold text-slate-700 uppercase">{role}</span></div>
             <ul className="p-3 space-y-1">
               {users.slice(0, 8).map(u => (
@@ -152,10 +163,10 @@ function SystemMonitoringTab() {
     <div className="space-y-6">
       {systemHealth && (
         <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-          <Card icon={Database} title="API Status" value={systemHealth.api_status} colorCls="border-t-emerald-600" />
-          <Card icon={Database} title="Database Status" value={systemHealth.database_status} colorCls="border-t-blue-600" />
-          <Card icon={Activity} title="AI Model Status" value={systemHealth.ai_model_status} colorCls="border-t-purple-600" />
-          <Card icon={Plug} title="OCR Service Status" value={systemHealth.ocr_service_status} colorCls="border-t-cyan-600" />
+          <Card icon={Database} title="API Status" value={systemHealth.api_status} colorCls="border-t-[#C8102E]" />
+          <Card icon={Database} title="Database Status" value={systemHealth.database_status} colorCls="border-t-[#C8102E]" />
+          <Card icon={Activity} title="AI Model Status" value={systemHealth.ai_model_status} colorCls="border-t-[#C8102E]" />
+          <Card icon={Plug} title="OCR Service Status" value={systemHealth.ocr_service_status} colorCls="border-t-[#C8102E]" />
           <Card icon={Activity} title="Total Claims" value={systemHealth.total_claims?.toLocaleString() ?? '—'} colorCls="border-t-blue-600" />
           <Card icon={Activity} title="Total Assessments" value={systemHealth.total_assessments?.toLocaleString() ?? '—'} colorCls="border-t-blue-600" />
           <Card icon={Activity} title="AI Coverage Rate" value={`${systemHealth.ai_coverage_rate}%`} colorCls="border-t-purple-600" />
@@ -220,7 +231,7 @@ function OcrMonitoringTab() {
       <Card icon={Plug} title="Total Documents" value={o.total_documents ?? 0} colorCls="border-t-blue-600" />
       <Card icon={CheckCircle} title="Processed" value={o.documents_completed ?? 0} colorCls="border-t-emerald-600" />
       <Card icon={Loader2} title="Pending" value={o.documents_pending ?? 0} colorCls="border-t-amber-600" />
-      <Card icon={AlertTriangle} title="Failed Jobs" value={o.documents_failed ?? 0} colorCls="border-t-red-600" />
+      <Card icon={AlertTriangle} title="Failed Jobs" value={o.documents_failed ?? 0} colorCls="border-t-[#8B0000]" />
       <Card icon={FileText} title="Success Rate" value={`${o.documents_completed ? pct : 0}%`} colorCls="border-t-purple-600" />
       <Card icon={Activity} title="Avg Confidence" value={`${o.average_extraction_confidence ?? 0}%`} colorCls="border-t-blue-600" />
     </div>
@@ -286,7 +297,8 @@ function RealOverview() {
       const next = { users: '—', api: '—', modelVersions: '—', db: '—', failedLogins: '—' };
       if (admin.status === 'fulfilled' && admin.value.ok) {
         const d = await admin.value.json();
-        next.users = d.total_users ?? d.users ?? '—';
+        // /departmental/admin returns users:{total,active,inactive,by_role}; read scalar.
+        next.users = d.total_users ?? d.users?.total ?? (typeof d.users === 'number' ? d.users : '—') ?? '—';
       }
       if (health.status === 'fulfilled' && health.value.ok) {
         next.api = (await health.value.json()).status ?? '—';
@@ -376,7 +388,7 @@ export default function AdminDashboard({ activeTab }) {
           <h1 className="text-2xl font-extrabold text-slate-900">System Administration Workspace</h1>
           <p className="text-xs text-slate-500 mt-0.5">Platform health, user management, permissions, audit trails & configuration</p>
         </div>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2 max-w-full">
           {NAV.map(t => (
             <button key={t.id} onClick={() => setTab(t.id)} className={`px-4 py-2 text-xs font-bold rounded-xl transition-colors ${tab === t.id ? 'bg-[#C8102E] text-white' : 'bg-white text-[#8B0000] hover:bg-[#FCEBED] border border-[#C8102E]'}`}>{t.label}</button>
           ))}

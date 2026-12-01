@@ -44,7 +44,7 @@ Insurance fraud presents substantial financial exposure, operational friction, a
 | **Backend API** | Python 3.11+ / 3.13, FastAPI, Uvicorn, Pydantic v2 |
 | **Database** | PostgreSQL with SQLAlchemy ORM (Automatic local SQLite fallback for dev) |
 | **Security & Auth** | JWT (PyJWT), PBKDF2-HMAC-SHA256 password hashing, RBAC dependencies |
-| **Machine Learning** | Ensemble rule engine, Isolation Forest anomalies, Random Forest classification |
+| **Machine Learning** | Rule ensemble + statistical isolation scorer (approximates Isolation Forest) + optional advisory supervised classifier (logistic regression; Random Forest evaluated in training) |
 | **Document OCR** | Tesseract OCR provider, cryptographic SHA-256 hashing, regex entity extraction |
 | **Frontend UI** | Responsive enterprise dashboard (Tailwind CSS, HTML5, Lucide/FontAwesome, React) |
 | **DevOps & QA** | Pytest, Docker, Docker Compose, Alembic migrations |
@@ -263,32 +263,59 @@ schema evolution applied by the startup helper.
 ### Supervised fraud classifier (optional advisory signal)
 
 `ml/train_supervised.py` trains on all labelled CSVs in `datasets/huggingface/`
-using `fraud_label` as the target. Outcome-revealing columns
-(`fraud_probability`, `fraud_scheme_type`, `detection_method`,
-`recovery_amount_usd`, `record_id`) are excluded. The script runs repeated
-stratified evaluations, saves the selected pipeline to
-`backend/app/ml/models/fraud_classifier.joblib`, and writes a JSON report to
-`ml/training_report.json`. The source CSVs are local inputs and are not
-committed; copy them into `datasets/huggingface/` before retraining.
+using `fraud_label` as the target. Outcome-revealing / target-leaking columns
+are excluded from the model (they are **not** supervised features): `fraud_label`
+(the target), `fraud_probability` (label is sampled from it),
+`fraud_scheme_type` (`'none'` iff non-fraud), `detection_method` (`'none'` iff
+non-fraud), `recovery_amount_usd` (>0 iff fraud; post-decision),
+`record_id` (identifier), `duplicate_claim_flag` (generated partly *from*
+`fraud_label`; **duplicate-claim detection is preserved in the rule engine** as
+`DUPLICATE_CLAIM_DETECTED`, not a supervised feature), `year` (constant 2024 in
+every supplied dataset), and `synthetic_indicators` (label source in some
+datasets). `backend/app/ml/supervised.py::_validate_artefact` rejects any
+artefact whose `feature_columns` contain a leakage column or do not match the
+10 ordered `FEATURE_COLUMNS`. The script runs repeated stratified evaluations,
+saves the selected pipeline to `backend/app/ml/models/fraud_classifier.joblib`,
+and writes a JSON report to `ml/training_report.json`. The source CSVs are local
+inputs and are not committed; copy them into `datasets/huggingface/` before
+retraining. See `docs/SUPERVISED_MODEL_AUDIT.md`.
 
 ```powershell
 python ml/train_supervised.py --runs 10 --compare-forest
 ```
 
-The supplied 360,000 labelled rows produced a logistic classifier with mean
-ROC-AUC **0.7169 ± 0.0019** and PR-AUC **0.3660 ± 0.0039** across 10 stratified
-splits (precision 0.2752, recall 0.5418, F1 0.3650). It was selected over the
-one-split Random Forest comparison (PR-AUC 0.3607). These are moderate scores,
-not production-grade certainty; the low precision is why the output remains
-advisory and cannot block a claim.
+The supplied 360,000 labelled rows produced a **leakage-free** logistic
+classifier on **10 features** with mean ROC-AUC **0.6344 ± 0.0045**, PR-AUC
+**0.2185 ± 0.0039**, precision **0.1917**, recall **0.5795**, F1 **0.2881** at
+threshold **0.50** (5 repeated stratified splits × 5-fold stratified CV, seed
+42; fixed-holdout precision 0.1903 / recall 0.5773 / F1 0.2862 / ROC-AUC 0.6345
+/ PR-AUC 0.2171). It was selected over a **Random Forest** comparison on
+clean data (CV PR-AUC 0.2089, ROC-AUC 0.6237); model selection is **not** on
+accuracy. The decision threshold is chosen by a **sweep** (0.30…0.70, reported
+with precision/recall/F1/FPR/FNR, objective `f1`, not accuracy) and saved in
+artifact metadata. Earlier figures (ROC-AUC 0.7169 / PR-AUC 0.3660) described a
+**pre-audit artefact that wrongly included `duplicate_claim_flag` + `year`
+(target leakage)** and are **not apples-to-apples**; metrics dropped once
+leakage was removed. **Fairness** per country is reported in
+`ml/training_report.json`; synthetic per-country fraud rates are generator
+parameters, not real-world fraud, and disparities are not proof of bias.
+These are moderate scores on **synthetic** data, not production-grade
+certainty; the low precision is why the output remains advisory and cannot
+block a claim.
 
 The trained classifier is **advisory only**: it contributes a bounded,
 explainable signal to the existing rule engine and never auto-rejects a claim.
 If the artefact is absent, the engine behaves exactly as before. Set
 `SUPERVISED_MODEL_ENABLED=false` or point `FRAUD_MODEL_PATH` elsewhere to
 disable/replace it. `backend/app/ml/supervised.py` contains the live claim to
-model-feature mapping; default values for missing fields come from the training
-data and are stored in the artefact metadata.
+model-feature mapping. Missing/invalid live features are passed as NaN for
+**trained-median imputation inside the saved pipeline** (flagged in
+`feature_status`); nothing is silently substituted from the dataset, no history
+is fabricated, and `document_completeness_score` is `unavailable_in_live_app`.
+`metadata['defaults']` is saved **for reference only and is not applied** at
+inference; `metadata['amount_reference']` (training-only population mean/std
+per country + global) is used to recompute `amount_deviation_zscore` identically
+at live inference.
 
 ## 8. Verification & Test Results
 
@@ -297,9 +324,9 @@ Frontend tests and production build are run from `frontend` with `npm test` and
 `npm run build`.
 
 ```text
-Backend: 185 passed, 1 skipped (1 Starlette/httpx deprecation warning) — ephemeral SQLite test database
-Frontend tests: 9 passed (Vitest + jsdom)
-Frontend build: 1487 modules transformed; no chunk over 500 kB (largest JS chunk 398.53 kB)
+Backend: 349 passed (2 non-failing Starlette deprecation warnings) — ephemeral SQLite test database
+Frontend tests: 15 passed (Vitest + jsdom)
+Frontend build: 1487 modules transformed; no chunk over 500 kB (largest JS chunk ~400 kB)
 ```
 
 `tests/conftest.py` gives each test run a disposable SQLite database seeded
@@ -365,7 +392,7 @@ Status legend: `COMPLETED AND TESTED` | `IMPLEMENTED BUT NOT FULLY TESTED` | `PA
 ### Honest-labelling notes (system requirements)
 
 - AI/machine outputs are labelled **potential/predictive/technical-anomaly**; nothing is auto-labelled confirmed fraud.
-- The statistical isolation scorer approximates Isolation Forest principles; sklearn/pandas are declared dependencies but not installed in the local dev environment (statistical alternative implemented, documented in `backend/app/ml/fraud_engine.py`).
+- The statistical isolation scorer approximates Isolation Forest principles and is implemented without sklearn in `backend/app/ml/fraud_engine.py`. `scikit-learn`, `pandas`, `numpy` and `joblib` are declared dependencies (`backend/requirements.txt`) used by the optional supervised classifier; a missing model artefact or missing ML extras leaves the rule engine unchanged.
 - ZIM regulatory values in `backend/app/services/zim_config.py` are configurable platform defaults — insurers must verify against current legislation with legal counsel.
 - The assistant (`/chatbot/*`) is deterministic-from-real-records; the optional external LLM path (`CHATBOT_LLM_API_KEY`) stays off unless configured.
 - The legacy "network" page on the dashboard remains as-is; the new fraud network workspace uses live data.

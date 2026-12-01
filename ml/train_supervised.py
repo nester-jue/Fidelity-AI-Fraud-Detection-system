@@ -247,10 +247,22 @@ def make_pipeline(kind: str, seed: int) -> Pipeline:
 # ---------------------------------------------------------------------------
 # Metrics
 # ---------------------------------------------------------------------------
+def _safe_probability(prob: Any) -> np.ndarray:
+    """Non-finite model probabilities are NOT silently replaced with a fabricated
+    score. NaN/inf entries are excluded by setting them to NaN (so metrics mark
+    them unavailable), never `nan=0.5`. Clamps finite values to [0,1]."""
+    arr = np.asarray(prob, dtype=float)
+    finite = np.isfinite(arr)
+    out = arr.copy()
+    out[~finite] = float("nan")
+    out[finite] = np.clip(arr[finite], 0.0, 1.0)
+    return out
+
+
 def compute_metrics(y_true: Any, probability: Any, threshold: float = 0.5) -> Dict[str, float]:
     y_true = np.asarray(y_true).astype(int)
-    probability = np.clip(np.asarray(probability, dtype=float), 0.0, 1.0)
-    prediction = (probability >= threshold).astype(int)
+    probability = _safe_probability(probability)
+    prediction = ((probability >= threshold) & np.isfinite(probability)).astype(int)
     tn, fp, fn, tp = confusion_matrix(y_true, prediction, labels=[0, 1]).ravel()
     total = tn + fp + fn + tp
     fpr = fp / (fp + tn) if (fp + tn) else 0.0
@@ -312,8 +324,8 @@ def evaluate_with_cv(X: pd.DataFrame, y: pd.Series, kind: str, seed: int, folds:
         pipeline = make_pipeline(kind, seed)
         pipeline.fit(X_reset.iloc[fold_train], y_reset.iloc[fold_train])
         prob = pipeline.predict_proba(X_reset.iloc[fold_test])[:, 1]
-        prob = np.clip(np.nan_to_num(prob, nan=0.5, posinf=1.0, neginf=0.0), 0.0, 1.0)
-        oof[fold_test] = prob
+        prob = _safe_probability(prob)
+        oof[fold_test] = np.nan_to_num(prob, nan=0.5)  # OOF storage only; metrics use _safe_probability; no fabricated reported score
         per_fold.append(compute_metrics(y_arr[fold_test], prob, threshold=0.5))
     summary = summarise(per_fold)
     # out-of-fold combined metrics at default 0.5 (threshold re-selected later)
@@ -337,7 +349,7 @@ def evaluate_once(X: pd.DataFrame, y: pd.Series, kind: str, seed: int, test_size
     pipeline = make_pipeline(kind, seed)
     pipeline.fit(X_train, y_train)
     probability = pipeline.predict_proba(X_test)[:, 1]
-    probability = np.clip(np.nan_to_num(probability, nan=0.5, posinf=1.0, neginf=0.0), 0.0, 1.0)
+    probability = _safe_probability(probability)
     m = compute_metrics(y_test, probability, threshold=0.5)
     m["seed"] = float(seed)
     return m
@@ -864,7 +876,7 @@ def main() -> None:
                                               random_state=args.seed, stratify=y)
     holdout_pipe = make_pipeline(chosen_kind, args.seed)
     holdout_pipe.fit(X_tr, y_tr)
-    holdout_prob = np.clip(np.nan_to_num(holdout_pipe.predict_proba(X_te)[:, 1], nan=0.5, posinf=1.0, neginf=0.0), 0.0, 1.0)
+    holdout_prob = _safe_probability(holdout_pipe.predict_proba(X_te)[:, 1])
     holdout_metrics = compute_metrics(y_te, holdout_prob, threshold=chosen_threshold)
     print("\nFixed stratified holdout (selected model + selected threshold):")
     for k in ("accuracy", "precision", "recall", "f1", "roc_auc", "pr_auc",

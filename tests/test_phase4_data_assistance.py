@@ -71,25 +71,27 @@ def test_notifications(client):
 
 # 3. Claim notes (claims dept)
 def test_claim_notes(client):
+    from tests.helpers import make_policy_and_claim
+
     db = SessionLocal()
     try:
         manager = db.query(User).filter(User.username == "claims.manager").first()
-        claims = db.query(Claim).filter(
-            Claim.assigned_officer_id.in_([
-                u.id for u in db.query(User).filter(User.role == RoleEnum.CLAIMS_OFFICER).all()
-            ])
-        ).limit(1).all()
+        officers = [u.id for u in db.query(User).filter(User.role == RoleEnum.CLAIMS_OFFICER).all()]
+        claims = db.query(Claim).filter(Claim.assigned_officer_id.in_(officers)).limit(1).all() if officers else []
         if claims:
-            db.add(ClaimNote(claim_id=claims[0].id, user_id=manager.id,
-                             note="Phase 4 test note", created_at=datetime.now(timezone.utc)))
-            db.commit()
-            ref = claims[0].claim_id
+            claim = claims[0]
         else:
-            ref = None
+            # Do not skip on empty data: construct a claims-officer-assigned claim
+            # so the departmental-notes path is always exercised.
+            claim = make_policy_and_claim(db, "NOTES-CUST", "POL-NOTES", "CLM-NOTES")
+            claim.assigned_officer_id = officers[0] if officers else manager.id
+            db.commit()
+        db.add(ClaimNote(claim_id=claim.id, user_id=manager.id,
+                         note="Phase 4 test note", created_at=datetime.now(timezone.utc)))
+        db.commit()
+        ref = claim.claim_id
     finally:
         db.close()
-    if ref is None:
-        pytest.skip("no claims assigned to claims officers in test DB")
     res = _ask(client, _headers_for("claims.manager"), f"Show my departmental notes for claim {ref}.")
     assert res.status_code == 200
     assert "note" in res.json()["response"].lower() or "no departmental notes" in res.json()["response"].lower()

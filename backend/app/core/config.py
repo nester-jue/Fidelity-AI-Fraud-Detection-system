@@ -138,3 +138,55 @@ if settings.ENVIRONMENT.lower() == "production":
         settings.CORS_ORIGINS = [o for o in settings.CORS_ORIGINS if o != "*"]
     if settings.ALLOW_PUBLIC_REGISTRATION and os.getenv("ALLOW_PUBLIC_REGISTRATION") is None:
         settings.ALLOW_PUBLIC_REGISTRATION = False
+
+def validate_production_security(cfg=None):
+    """Refuse insecure production configuration. Never silently falls back to
+    development defaults. Does NOT enable any security setting; it only verifies.
+    Local/development is unaffected. Returns list of issues (empty = ok).
+    """
+    cfg = cfg or settings
+    issues = []
+    if cfg.ENVIRONMENT.lower() != "production":
+        return issues  # development/demo unaffected
+
+    # JWT secret: set, non-default, sufficiently long.
+    default_secret = "fidelity-life-nexa-fraud-detection-secret-2026"
+    if not cfg.JWT_SECRET_KEY or cfg.JWT_SECRET_KEY == default_secret:
+        issues.append("JWT_SECRET_KEY must be set to a unique secret (not the development default).")
+    elif len(cfg.JWT_SECRET_KEY) < 32:
+        issues.append("JWT_SECRET_KEY is too short for production (>=32 chars recommended).")
+    if cfg.JWT_ALGORITHM not in ("HS256", "RS256", "ES256"):
+        issues.append("JWT_ALGORITHM must be a strong supported algorithm.")
+
+    # CORS: no wildcard; no localhost-only origins in production.
+    origins = [o for o in cfg.CORS_ORIGINS if o.strip()]
+    if not origins:
+        issues.append("CORS_ORIGINS must list explicit production origins (no wildcard/empty).")
+    if "*" in origins:
+        issues.append("CORS wildcard '*' is not allowed in production.")
+    if origins and all(("localhost" in o or "127.0.0.1" in o or "0.0.0.0" in o) for o in origins):
+        issues.append("CORS_ORIGINS appear to be localhost-only in production.")
+
+    # Demo / public registration must not silently be on in production.
+    if cfg.DEMO_MODE:
+        issues.append("DEMO_MODE must be false in production.")
+    if cfg.ALLOW_PUBLIC_REGISTRATION:
+        issues.append("ALLOW_PUBLIC_REGISTRATION must be explicitly disabled in production.")
+
+    # Database: no SQLite in production; explicit connection string.
+    db_url = (cfg.DATABASE_URL or "").lower()
+    if db_url.startswith("sqlite"):
+        issues.append("SQLite is not permitted as a production database.")
+    if cfg.DATABASE_URL == "" and not (cfg.POSTGRES_HOST and cfg.POSTGRES_DB):
+        issues.append("A production PostgreSQL connection must be configured.")
+
+    return issues
+
+
+def enforce_production_security(cfg=None):
+    """Raise RuntimeError listing insecure production config; never silently falls back."""
+    issues = validate_production_security(cfg)
+    if issues:
+        raise RuntimeError("Insecure production configuration: " + "; ".join(issues))
+    return True
+

@@ -84,4 +84,29 @@ describe('apiCall', () => {
     expect(internalSignal.aborted).toBe(true);
     await expect(pending).resolves.toBe(response);
   });
+
+  it('on 401 from /auth/token it does NOT clear session or reload (no bounce to login)', async () => {
+    sessionStorage.setItem('fide_token', 'tok-keep');
+    const reload = vi.fn();
+    let spy;
+    try { spy = vi.spyOn(window.location, 'reload').mockImplementation(reload); } catch { /* jsdom */ }
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, status: 401, json: async () => ({}) }));
+
+    await expect(apiCall('/auth/token', { method: 'POST', body: 'x' })).rejects.toThrow(/Session expired/);
+    expect(sessionStorage.getItem('fide_token')).toBe('tok-keep'); // not cleared on auth-token 401
+    expect(reload).not.toHaveBeenCalled();
+    spy && spy.mockRestore();
+  });
+
+  it('on 401 for an authenticated call clears the stale token', async () => {
+    sessionStorage.setItem('fide_token', 'stale');
+    let spy;
+    try { spy = vi.spyOn(window.location, 'reload').mockImplementation(() => {}); } catch { /* jsdom */ }
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, status: 401, json: async () => ({}) }));
+
+    await expect(apiCall('/users/')).rejects.toThrow(/Session expired/);
+    expect(sessionStorage.getItem('fide_token')).toBeNull(); // stale token cleared
+    spy && spy.mockRestore();
+  });
+
 });

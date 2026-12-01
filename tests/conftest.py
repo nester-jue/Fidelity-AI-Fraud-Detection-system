@@ -32,7 +32,7 @@ import pytest  # noqa: E402
 
 from backend.app.services.db import SessionLocal, engine, init_db  # noqa: E402
 from backend.app.models.sqlalchemy_models import (  # noqa: E402
-    AuditLog, Claim, OCRDocument, Policy, User,
+    AuditLog, Claim, OCRDocument, Organisation, Policy, User,
 )
 from tests.helpers import make_policy_and_claim  # noqa: E402
 
@@ -63,6 +63,14 @@ def _seed() -> None:
 
     db = SessionLocal()
     try:
+        # Tenant-scoped tables reference organisations.id with a foreign key;
+        # seed the organisations referenced by the test suite (and the demo
+        # tenant) so tenant-isolation tests can attach rows to real tenants.
+        for org_id, org_name in ((1, "Organisation One"), (2, "Organisation Two")):
+            if db.query(Organisation).filter(Organisation.id == org_id).first() is None:
+                db.add(Organisation(id=org_id, name=org_name, slug=f"org-{org_id}", is_active=True))
+        db.flush()
+
         investigator = db.query(User).filter(User.username == "investigator").first()
         policy = db.query(Policy).filter(Policy.policy_number == "POL-LIF-801294").first()
         existing = db.query(Claim).filter(Claim.claim_id == "CLM-TEST-FOREIGN").first()

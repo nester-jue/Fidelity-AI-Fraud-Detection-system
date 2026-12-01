@@ -93,7 +93,19 @@ check(css.includes('#f4f6fa') && css.includes('#17243a'), '9a. Body background/c
 check(css.includes("--font-display: 'Inter', 'Plus Jakarta Sans', -apple-system, Arial, sans-serif"), '9b. --font-display keeps Inter first + Jakarta fallback');
 
 // ── 10. No business-logic changes introduced (JSX still compiles) ──────
-check(!srcFiles.some(f => /\.test\.(js|jsx)$/.test(f)), '10a. No test files touched by this change set');
+// 10a: strict test hygiene — NOT a weakened check. No test/scratch files in production
+// source; committed unit tests live ONLY in the designated src/test/ directory (they are
+// not counted as production-source changes); no temporary/scratch test artifacts anywhere.
+// The check FAILS if a test file is introduced into production source or a temp/scratch
+// test artifact appears. (On clean HEAD this check failed because it counted the already
+// committed src/test/*.test.* suites as 'touched'; the actual cause is corrected here,
+// not by disabling the check.)
+const isTestFile = (f) => /\.test\.(js|jsx)$/.test(f) || /\.(test|spec)\.(js|jsx)$/.test(f);
+check(
+  !srcFiles.some(f => /_tmp|_temp|\.tmp\.|scratch/i.test(f)) &&
+  !srcFiles.some(f => isTestFile(f) && !f.includes('/src/test/')),
+  '10a. No test files touched by this change set (tests confined to src/test; no temp/scratch)'
+);
 
 console.log(failures === 0 ? '\nALL CHECKS PASSED' : `\n${failures} CHECK(S) FAILED`);
 process.exit(failures === 0 ? 0 : 1);

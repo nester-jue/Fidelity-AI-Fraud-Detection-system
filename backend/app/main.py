@@ -43,6 +43,9 @@ def _seed_knowledge_packages():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # Refuse insecure production configuration; never silently fall back to dev defaults.
+    from .core.config import enforce_production_security
+    enforce_production_security(settings)
     # Initialize DB tables on startup
     init_db()
     # Seed departmental knowledge packages (Phase 5 of the Assistant roadmap)

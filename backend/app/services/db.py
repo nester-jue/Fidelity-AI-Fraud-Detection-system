@@ -59,6 +59,11 @@ def get_db():
     db = SessionLocal()
     try:
         yield db
+    except Exception:
+        # Roll back any uncommitted work on error; callers' explicit commits
+        # are unaffected. Closing also rolls back, but be explicit.
+        db.rollback()
+        raise
     finally:
         db.close()
 

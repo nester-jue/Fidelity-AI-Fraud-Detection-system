@@ -8,7 +8,8 @@
 
  Corporate palette (single source of truth; mirrors tailwind.config.js):
  Fidelity Red : #C8102E Dark Red : #8B0000 Light Red : #FCEBED
- White : #FFFFFF Dark Text : #222222 Border : #EEEEEE
+ White : #FFFFFF Dark Text : #17243a Border : #EEEEEE
+ Page surface : #f4f6fa Dark heading/text : #17243a
 
  Rules enforced globally:
  • Predominantly white + red. No blue/purple/green/orange/dark panels.
@@ -47,7 +48,7 @@
  --text-dark: var(--fidelity-text);
  --heading-color: #222222; /* headings ALWAYS black/dark charcoal */
  --border-subtle: var(--fidelity-border);
- --surface-page: #FFFFFF;
+ --surface-page: #f4f6fa; /* page canvas; cards remain white */
  --surface-card: #FFFFFF;
 
  /* risk presentation (text label always rendered alongside colour) */
@@ -57,9 +58,9 @@
  --risk-low-indicator: #C8102E;
 
  /* ── Font families ───────────────────────────────────────────────────── */
- --font-display: 'Inter', 'Montserrat', -apple-system, Arial, sans-serif;
+ --font-display: 'Inter', 'Plus Jakarta Sans', -apple-system, Arial, sans-serif; /* Inter first; Montserrat no longer used as primary */
  --font-body: 'Inter', Arial, sans-serif;
- --font-sans: var(--font-body);
+ --font-sans:    var(--font-body);
  --font-formal: 'Times New Roman', Times, serif;
 
  /* ── Font sizes (responsive clamp) ───────────────────────────────────── */
@@ -107,7 +108,7 @@ body {
  margin: 0;
  font-family: var(--font-body);
  background: var(--surface-page); /* WHITE primary background */
- color: var(--fidelity-text); /* #222222 dark text */
+ color: #17243a; /* dark readable text */
  -webkit-font-smoothing: antialiased;
 }
 

@@ -4,7 +4,7 @@ from datetime import date, datetime, timezone
 from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, BackgroundTasks, Query, status
 from sqlalchemy.orm import Session
-from sqlalchemy import desc
+from sqlalchemy import desc, or_
 
 from ..services.db import get_db, SessionLocal
 from ..services import tenant as tenant_service
@@ -84,7 +84,7 @@ def _run_ai_claim_analysis(claim_id: int):
             cust_claims = historical_behavior.get_customer_claim_history(db, claim.customer_id)
             isolation_stats = isolation_baseline_from_claims(
                 [{"amount": c.amount, "latency_days": (c.submission_date - c.incident_date).days if c.submission_date and c.incident_date else 0,
-                  "claim_frequency_30d": 0, "days_since_inception": 0} for c in cust_claims]
+                  "claim_frequency_30d": 0, "days_since_inception": None} for c in cust_claims]
             )
         claim_for_features = {
             "claim_id": claim.claim_id,
@@ -99,20 +99,31 @@ def _run_ai_claim_analysis(claim_id: int):
                 if claim.submission_date and h.submission_date
                 and abs((claim.submission_date - h.submission_date).days) <= 30
             ) + 1,
-            "days_since_inception": (claim.incident_date - claim.policy.effective_date).days
-                                    if claim.policy and claim.policy.effective_date and claim.incident_date else 0,
+            # Missing dates -> None (NOT a fabricated 0); consistent with supervised.
+            # `max(0,...)` is NOT applied here; an incident before policy inception
+            # is surfaced by the rule engine (INCIDENT_PRIOR_TO_POLICY_START), not
+            # silently clamped to "0 days since inception".
+            "days_since_inception": ((claim.incident_date - claim.policy.effective_date).days
+                                     if claim.policy and claim.policy.effective_date and claim.incident_date else None),
         }
         isolation_features = isolation_features_from_claim(claim_for_features, history_list)
 
         # 3. Policy & Customer records
         policy_dict = {
-            "policy_number": claim.policy.policy_number if claim.policy else "UNKNOWN",
-            "policy_type": claim.policy.policy_type if claim.policy else "Life",
-            "effective_date": claim.policy.effective_date.isoformat() if claim.policy else "2023-01-01",
-            "coverage_amount": getattr(claim.policy, "coverage_amount", 50000.0) or 50000.0,
+            "policy_number": claim.policy.policy_number if claim.policy else None,
+            # Never assume an unknown policy type is "Life"; missing -> None (explicit)
+            "policy_type": claim.policy.policy_type if claim.policy else None,
+            # Honesty: never fabricate a policy effective date or coverage amount.
+            # Policy.effective_date is non-null when a policy exists; no
+            # `Policy.coverage_amount` column exists, so coverage is None unless
+            # a policy actually provides it (then no coverage-limit inference is
+            # possible). claims are rejected with 404 for an unknown policy.
+            "effective_date": (claim.policy.effective_date.isoformat()
+                               if claim.policy and claim.policy.effective_date else None),
+            "coverage_amount": getattr(claim.policy, "coverage_amount", None),
         }
         cust_dict = {
-            "customer_id": claim.customer.customer_id if claim.customer else "UNKNOWN",
+            "customer_id": claim.customer.customer_id if claim.customer else None,
             "national_id": claim.customer.national_id if claim.customer else "",
             "name": claim.customer.name if claim.customer else "",
             # wire DOB so the supervised layer can derive claimant_age; nullable
@@ -204,30 +215,72 @@ def _run_ai_claim_analysis(claim_id: int):
             assessment.ensemble_score = assessment_res.get("ensemble_score")
             assessment.isolation_score = assessment_res.get("isolation_score")
 
-        # 6. Flag claim & notify if High or Critical risk
+        # 6. Elevated-risk handling. AI is ADVISORY ONLY: it may recommend
+        # investigation and notify; it never rejects/denies/pays/fraud-declares,
+        # and never overrides a human-finalised claim. A human records outcome.
         if assessment_res["risk_category"] in ["High", "Critical"]:
-            if claim.status in ["submitted", "in_review"]:
+            claim_org = getattr(claim, "organisation_id", None)
+            human_finalised = claim.status in HUMAN_FINAL_CLAIM_STATUSES
+            # Only flag a claim awaiting triage; never reset/override human states.
+            ai_actionable = claim.status in ("submitted", "in_review") and not human_finalised
+            if ai_actionable:
+                _prev_claim_status = claim.status
                 claim.status = "flagged"
-
-            # Create an investigation alert record if none exists
-            existing_inv = db.query(Investigation).filter(Investigation.claim_id == claim.id).first()
-            if not existing_inv:
-                inv = Investigation(
-                    claim_id=claim.id,
-                    investigator_id=1,  # Default system investigator
-                    status="open",
-                    notes=f"Auto-generated priority investigation: {assessment_res['explanation']}",
-                    opened_at=datetime.now(timezone.utc),
+                log_audit_trail(
+                    db, None, action="CLAIM_STATUS_UPDATED", target=f"Claim:{claim.claim_id}",
+                    detail={"old_status": _prev_claim_status, "new_status": "flagged",
+                            "actor": "AI_ADVISORY", "advisory": True, "human_review_required": True},
                 )
-                db.add(inv)
 
-            # Alert notification for investigators
-            notif = Notification(
-                recipient_id=1,
-                message=f"URGENT FRAUD ALERT: Claim {claim.claim_id} flagged as {assessment_res['risk_category']} Risk (Score: {assessment_res['risk_score']}/100).",
-                read=False,
+            neutral_msg = (
+                f"Elevated Fraud Risk Detected — Claim Requires Review: {claim.claim_id} "
+                f"(AI risk {assessment_res['risk_category']}, score {assessment_res['risk_score']}/100). "
+                f"Investigation Recommended; AI Risk Assessment Available (advisory, not a fraud determination)."
             )
-            db.add(notif)
+
+            # Notify real eligible recipients in-org; never a hardcoded user id;
+            # never silently discard — record an audit event if no recipient.
+            recipients = _notification_recipients(db, claim_org)
+            if recipients:
+                for rcpt in recipients:
+                    db.add(Notification(recipient_id=rcpt.id, message=neutral_msg, read=False))
+                log_audit_trail(
+                    db, None, action="CLAIM_RISK_ALERT_SENT", target=f"Claim:{claim.claim_id}",
+                    detail={"recipients": [u.id for u in recipients], "risk_category": assessment_res["risk_category"],
+                            "advisory": True, "model_version": assessment_res.get("model_version")},
+                )
+            else:
+                log_audit_trail(
+                    db, None, action="CLAIM_RISK_ALERT_NO_RECIPIENT", target=f"Claim:{claim.claim_id}",
+                    detail={"reason": "no eligible in-org investigator/admin recipient", "risk_category": assessment_res["risk_category"],
+                            "advisory": True},
+                )
+
+            # Auto-open an investigation ONLY if actionable and none exists AND a
+            # real in-org investigator is available; never invent an assignee.
+            # NOTE: auto-opening is existing behaviour pending business approval;
+            # investigator_id is NOT NULL, so no-investigator case creates nothing.
+            existing_inv = db.query(Investigation).filter(Investigation.claim_id == claim.id).first()
+            if not existing_inv and ai_actionable:
+                inv_user = _resolve_investigator(db, claim_org)
+                if inv_user:
+                    db.add(Investigation(
+                        claim_id=claim.id,
+                        investigator_id=inv_user.id,  # real, active, in-org Fraud Investigator
+                        status="open",
+                        notes=f"AI-advisory: elevated risk; pending human review. {assessment_res['explanation']}",
+                        opened_at=datetime.now(timezone.utc),
+                    ))
+                    log_audit_trail(
+                        db, None, action="INVESTIGATION_AUTO_RECOMMENDED", target=f"Claim:{claim.claim_id}",
+                        detail={"investigator_id": inv_user.id, "advisory": True, "human_review_required": True},
+                    )
+                else:
+                    # investigator_id NOT NULL + no invented assignment: record pending.
+                    log_audit_trail(
+                        db, None, action="INVESTIGATION_PENDING_NO_ELIGIBLE_INVESTIGATOR", target=f"Claim:{claim.claim_id}",
+                        detail={"advisory": True, "human_review_required": True},
+                    )
 
         db.commit()
     except Exception as e:
@@ -235,6 +288,179 @@ def _run_ai_claim_analysis(claim_id: int):
         print(f"Error in background AI claim analysis for claim {claim_id}: {e}")
     finally:
         db.close()
+
+def _naive_dt(value):
+    """Normalize a datetime/date/string to naive UTC-less datetime; None if invalid/missing."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, datetime):
+        return value.replace(tzinfo=None) if value.tzinfo is not None else value
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00").replace("z", "+00:00"))
+        return parsed.replace(tzinfo=None) if parsed.tzinfo is not None else parsed
+    except ValueError:
+        return None
+
+
+
+
+def claim_lookup_filter(claim_id):
+    """Cross-database-safe claim lookup filter.
+
+    ``claim_id`` (string column) is always matched; the integer primary key is
+    matched ONLY when the supplied identifier is a pure integer string. This
+    avoids PostgreSQL ``integer = text`` type errors for non-numeric claim
+    references while preserving numeric-id access. No schema change.
+    """
+    cid = str(claim_id).strip()
+    conditions = [Claim.claim_id == cid]
+    if cid.isdigit():
+        try:
+            conditions.append(Claim.id == int(cid))
+        except (ValueError, TypeError):
+            pass
+    return or_(*conditions)
+
+# Claim statuses already used by the system (no invented lifecycle). Unknown
+# values are rejected; permitted transitions between these require business
+# approval (see docs/PHASE_7A_*). AI may only move a claim to "flagged" and
+# never sets a human-finalised outcome.
+# Roles authorised to see sensitive claimant identity fields (national ID).
+# Other authenticated roles receive minimised claim data. No field-level change
+# for unauthorised roles; authorised claims processing/investigation preserved.
+CLAIM_SENSITIVE_ROLES = (
+    RoleEnum.SYSTEM_ADMIN, RoleEnum.CLAIMS_OFFICER, RoleEnum.CLAIMS_MANAGER,
+    RoleEnum.FRAUD_INVESTIGATOR, RoleEnum.COMPLIANCE_OFFICER,
+)
+
+
+def _can_view_sensitive_claimant(user):
+    return getattr(user, "role", None) in CLAIM_SENSITIVE_ROLES
+
+
+CLAIM_STATUSES = (
+    "submitted", "flagged", "in_review", "approved", "rejected",
+    "pending_documents", "under_investigation", "cleared",
+)
+# Human-finalised outcomes that AI rescoring must never override.
+HUMAN_FINAL_CLAIM_STATUSES = ("approved", "rejected", "cleared")
+
+
+def _resolve_investigator(db, claim_org):
+    """Active, authorised Fraud Investigator in the claim's own organisation.
+
+    Never cross-organisation; never an arbitrary seeded user; None if no
+    eligible investigator exists (caller must handle without inventing one).
+    """
+    if db is None:
+        return None
+    return (
+        db.query(User).filter(
+            User.role == RoleEnum.FRAUD_INVESTIGATOR,
+            User.is_active == True,
+            User.organisation_id == claim_org,
+        ).order_by(User.id).first()
+    )
+
+
+def _notification_recipients(db, claim_org):
+    """Active Fraud Investigators + System Admins in the claim's organisation."""
+    if db is None:
+        return []
+    return db.query(User).filter(
+        User.role.in_([RoleEnum.FRAUD_INVESTIGATOR, RoleEnum.SYSTEM_ADMIN]),
+        User.is_active == True,
+        User.organisation_id == claim_org,
+    ).all()
+
+
+def _claim_organisation(claim):
+    return getattr(claim, "organisation_id", None)
+
+
+def _user_organisation(user):
+    return getattr(user, "organisation_id", None)
+
+
+def assert_claim_access(claim, current_user, db=None, require_owner: bool = False):
+    """Backend-enforced per-claim access. Never rely on frontend hiding.
+
+    - `system_admin` retains authorised administrative access.
+    - Organisation/tenant isolation: a claim scoped to an organisation cannot be
+      accessed by a user in a different organisation (and cross-org is denied
+      even when tenant isolation flag is off, defense-in-depth).
+    - Claims Officers are restricted to claims assigned to them or unassigned.
+    - `require_owner` (for updates) additionally forbids claims officers acting
+      on claims assigned to another officer; claims_manager/system_admin pass.
+    Returns silently on success; raises 403 otherwise. Does not leak sensitive
+    info in the error.
+    """
+    role = getattr(current_user, "role", None)
+    if role == RoleEnum.SYSTEM_ADMIN:
+        return  # admin administrative access (still tenant-bound at ORM when enabled)
+
+    claim_org = _claim_organisation(claim)
+    user_org = _user_organisation(current_user)
+    # Organisation isolation (defense-in-depth on top of ORM tenant filtering).
+    if claim_org is not None:
+        if user_org is None or claim_org != user_org:
+            raise HTTPException(status_code=403, detail="Not authorised to access this claim.")
+
+    assigned = getattr(claim, "assigned_officer_id", None)
+    uid = getattr(current_user, "id", None)
+
+    if role == RoleEnum.CLAIMS_OFFICER:
+        # Claims officer: only own claims or unassigned.
+        if assigned not in (None, uid):
+            raise HTTPException(status_code=403, detail="Not authorised to access this claim.")
+
+    if require_owner and role == RoleEnum.CLAIMS_OFFICER:
+        if assigned not in (None, uid):
+            raise HTTPException(status_code=403, detail="Not authorised to update this claim.")
+
+def validate_claim_against_policy(policy, incident_dt, submission_dt=None):
+    """Safe policy coverage-period validation. NEVER invents dates or eligibility
+    rules. Raises HTTPException on missing/invalid policy dates, not-yet-effective,
+    expired, or incident/submission outside the policy coverage period. Policy
+    status / premium payment / product-type / coverage-limit checks are NOT
+    enforced here because those fields are not in the Policy schema (see PHASE 4
+    proposed migration); they require Fidelity business rules. No auto-reject of
+    fraud; this only validates policy data completeness + coverage period.
+    """
+    if policy is None:
+        raise HTTPException(status_code=404, detail="Policy not found in the policy administration records.")
+    effective = _naive_dt(getattr(policy, "effective_date", None))
+    expiry = _naive_dt(getattr(policy, "expiry_date", None))
+    incident = _naive_dt(incident_dt)
+    submission = _naive_dt(submission_dt)
+
+    problems = []
+    if effective is None:
+        problems.append(("policy.effective_date", "Policy effective date is missing or invalid; cannot validate coverage period."))
+    if expiry is None:
+        problems.append(("policy.expiry_date", "Policy expiry date is missing or invalid; cannot validate coverage period."))
+    if incident is None:
+        problems.append(("incident_date", "Claim incident date is missing or invalid."))
+    if problems:
+        raise HTTPException(status_code=422, detail={"policy_validation": problems, "note": "No dates were fabricated; provide valid policy/claim dates."})
+
+    # Not-yet-effective policy
+    if submission is not None and submission < effective:
+        problems.append(("policy_not_yet_effective", "Policy is not yet effective at claim submission."))
+    # Expired policy / claim submitted after policy expiry
+    if submission is not None and submission > expiry:
+        problems.append(("policy_expired", "Policy has expired; claim submitted after policy expiry."))
+    # Claim incident outside the policy coverage period
+    if incident < effective:
+        problems.append(("incident_before_policy_start", "Claim incident date is before the policy effective date."))
+    if incident > expiry:
+        problems.append(("incident_after_policy_expiry", "Claim incident date is after the policy expiry date."))
+    if problems:
+        raise HTTPException(status_code=422, detail={"policy_validation": problems, "note": "Incident date is distinguished from submission date; no dates were fabricated."})
+    return True
 
 @router.post("/submit", summary="Submit a new insurance claim with documents and auto-score fraud risk")
 async def submit_claim(
@@ -262,6 +488,12 @@ async def submit_claim(
             status_code=404,
             detail="Policy not found in the policy administration records. Register the policy before submitting a claim.",
         )
+
+    # 1b. Claim eligibility / policy coverage-period validation (no invented dates;
+    #     incident vs submission distinguished; no AI auto-reject). Does NOT check
+    #     policy status / premium / product-type / coverage (schema + Fidelity rules needed).
+    submission_dt = datetime.now(timezone.utc)
+    validate_claim_against_policy(policy, incident_dt, submission_dt)
 
     # 2. Create Claim record
     claim_ref = f"CLM-2026-{uuid.uuid4().hex[:6].upper()}"
@@ -325,6 +557,13 @@ async def list_claims(
 ):
     query = db.query(Claim).order_by(desc(Claim.submission_date))
 
+    # Organisation (tenant) isolation, defense-in-depth on top of ORM filtering:
+    # non-admins never see another organisation's claims; legacy NULL-org rows
+    # are retained for single-tenant deployments. System Admins are authorised.
+    if current_user.role != RoleEnum.SYSTEM_ADMIN:
+        org = current_user.organisation_id
+        query = query.filter((Claim.organisation_id == org) | (Claim.organisation_id.is_(None)))
+
     # Departmental data-access restriction: Claims Officers see their own
     # assignments (or unassigned claims awaiting assignment).
     if current_user.role == RoleEnum.CLAIMS_OFFICER:
@@ -357,7 +596,7 @@ async def list_claims(
             "policy_type": c.policy.policy_type if c.policy else "",
             "customer_name": c.customer.name if c.customer else "",
             "customer_id": c.customer.customer_id if c.customer else "",
-            "national_id": c.customer.national_id if c.customer else "",
+            "national_id": (c.customer.national_id if (c.customer and _can_view_sensitive_claimant(current_user)) else ""),
             "claim_type": c.claim_type,
             "amount": c.amount,
             "incident_date": c.incident_date.isoformat() if c.incident_date else "",
@@ -377,13 +616,12 @@ async def get_claim_details(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_active_user),
 ):
-    claim = db.query(Claim).filter((Claim.claim_id == claim_id) | (Claim.id == claim_id)).first()
+    claim = db.query(Claim).filter(claim_lookup_filter(claim_id)).first()
     if not claim:
         raise HTTPException(status_code=404, detail=f"Claim '{claim_id}' not found.")
 
-    # Departmental data-access restriction
-    if current_user.role == RoleEnum.CLAIMS_OFFICER and claim.assigned_officer_id not in (None, current_user.id):
-        raise HTTPException(status_code=403, detail="Not authorised to view this claim.")
+    # Departmental data-access restriction + organisation isolation + per-claim ownership
+    assert_claim_access(claim, current_user, db)
 
     assessment = claim.assessment
     investigation = db.query(Investigation).filter(Investigation.claim_id == claim.id).first()
@@ -406,7 +644,7 @@ async def get_claim_details(
         "customer": {
             "customer_id": claim.customer.customer_id if claim.customer else None,
             "name": claim.customer.name if claim.customer else None,
-            "national_id": claim.customer.national_id if claim.customer else None,
+            "national_id": (claim.customer.national_id if (claim.customer and _can_view_sensitive_claimant(current_user)) else None),
             "date_of_birth": claim.customer.date_of_birth.isoformat() if claim.customer and claim.customer.date_of_birth else None,
         },
         "documents": [
@@ -443,12 +681,25 @@ async def update_claim_status(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_roles([RoleEnum.CLAIMS_OFFICER, RoleEnum.CLAIMS_MANAGER, RoleEnum.SYSTEM_ADMIN])),
 ):
-    claim = db.query(Claim).filter((Claim.claim_id == claim_id) | (Claim.id == claim_id)).first()
+    claim = db.query(Claim).filter(claim_lookup_filter(claim_id)).first()
     if not claim:
         raise HTTPException(status_code=404, detail="Claim not found.")
 
+    # Per-claim ownership + organisation isolation for updates (not just role).
+    assert_claim_access(claim, current_user, db, require_owner=True)
+
+    new_status = status.lower().strip()
+    # Reject invalid/unknown transitions. Permitted transitions between known
+    # statuses require business approval; no arbitrary lifecycle is invented.
+    if new_status not in CLAIM_STATUSES:
+        raise HTTPException(
+            status_code=422,
+            detail={"invalid_status": status, "allowed_statuses": list(CLAIM_STATUSES),
+                    "note": "Unknown claim status; permitted transitions require business approval."},
+        )
+
     old_status = claim.status
-    claim.status = status.lower()
+    claim.status = new_status
     db.commit()
 
     log_audit_trail(
@@ -470,18 +721,23 @@ async def request_missing_documents(
     current_user: User = Depends(require_department([RoleEnum.CLAIMS_OFFICER])),
 ):
     """Requests additional documentation for a claim — sets status to pending_documents."""
-    claim = db.query(Claim).filter((Claim.claim_id == claim_id) | (Claim.id == claim_id)).first()
+    claim = db.query(Claim).filter(claim_lookup_filter(claim_id)).first()
     if not claim:
         raise HTTPException(status_code=404, detail="Claim not found.")
-    if current_user.role == RoleEnum.CLAIMS_OFFICER and claim.assigned_officer_id not in (None, current_user.id):
-        raise HTTPException(status_code=403, detail="Not authorised to update this claim.")
+    # Per-claim ownership + organisation isolation for updates (not just role).
+    assert_claim_access(claim, current_user, db, require_owner=True)
 
+    old_status = claim.status
     claim.status = "pending_documents"
     db.commit()
 
     log_audit_trail(
         db, current_user, action="CLAIM_DOCUMENTS_REQUESTED", target=f"Claim:{claim.claim_id}",
-        detail={"reason": reason}
+        detail={"reason": reason, "old_status": old_status, "new_status": claim.status}
+    )
+    log_audit_trail(
+        db, current_user, action="CLAIM_STATUS_UPDATED", target=f"Claim:{claim.claim_id}",
+        detail={"old_status": old_status, "new_status": claim.status, "actor": current_user.username}
     )
     return {
         "message": f"Additional documentation requested for {claim.claim_id}. Status: pending_documents.",
@@ -498,21 +754,53 @@ async def forward_claim_to_investigation(
     current_user: User = Depends(require_roles([RoleEnum.CLAIMS_OFFICER, RoleEnum.CLAIMS_MANAGER, RoleEnum.SYSTEM_ADMIN])),
 ):
     """Creates an investigation case for a claim and alerts investigators."""
-    claim = db.query(Claim).filter((Claim.claim_id == claim_id) | (Claim.id == claim_id)).first()
+    claim = db.query(Claim).filter(claim_lookup_filter(claim_id)).first()
     if not claim:
         raise HTTPException(status_code=404, detail="Claim not found.")
+
+    # Per-claim ownership + organisation isolation before creating an investigation.
+    assert_claim_access(claim, current_user, db, require_owner=True)
 
     existing = db.query(Investigation).filter(Investigation.claim_id == claim.id).first()
     if existing:
         return {"message": "Investigation case already exists for this claim.", "investigation_id": existing.id}
 
     # Forward to the Fraud Investigation Department: assign to SIU investigator
-    investigator = (
-        db.query(User).filter(User.role == RoleEnum.FRAUD_INVESTIGATOR, User.is_active == True).order_by(User.id).first()
-    )
+    # in the claim's own organisation (tenant isolation; never cross-org assign).
+    claim_org = getattr(claim, "organisation_id", None)
+    investigator = _resolve_investigator(db, claim_org)
+
+    # Handle no eligible investigator: investigator_id is NOT NULL and no
+    # assignment rule exists; do NOT invent assignment or use a hardcoded id.
+    if not investigator:
+        # still flag for review + notify eligible admins in-org; audit; no invented investigator
+        claim.status = "flagged"
+        db.commit()
+        recipients = _notification_recipients(db, claim_org)
+        for inv_user in recipients:
+            db.add(Notification(
+                recipient_id=inv_user.id,
+                message=f"Investigation Recommended — Claim Requires Review: {claim.claim_id} forwarded, but no eligible in-org Fraud Investigator is available. AI Risk Assessment Available (advisory).",
+                read=False,
+            ))
+        if recipients:
+            db.commit()
+        log_audit_trail(
+            db, current_user, action="CLAIM_FORWARDED_TO_INVESTIGATION", target=f"Claim:{claim.claim_id}",
+            detail={"investigation_id": None, "investigator_assigned": False,
+                    "pending": "no eligible in-org Fraud Investigator; pending review",
+                    "notified_recipients": [u.id for u in recipients]}
+        )
+        return {
+            "message": f"Claim {claim.claim_id} flagged for review; no eligible in-org Fraud Investigator available. No investigation assigned.",
+            "investigation_id": None,
+            "claim_id": claim.claim_id,
+            "investigation_status": "pending_no_eligible_investigator",
+        }
+
     new_inv = Investigation(
         claim_id=claim.id,
-        investigator_id=investigator.id if investigator else 1,
+        investigator_id=investigator.id,  # real, active, in-org Fraud Investigator
         status="open",
         notes=f"Forwarded by {current_user.full_name or current_user.username}: {notes}",
         outcome=None,
@@ -523,21 +811,27 @@ async def forward_claim_to_investigation(
     db.commit()
     db.refresh(new_inv)
 
-    # Alert investigators
-    for inv_user in db.query(User).filter(
-        User.role.in_([RoleEnum.FRAUD_INVESTIGATOR, RoleEnum.SYSTEM_ADMIN]),
-        User.is_active == True,
-    ).all():
+    # Alert investigators in the claim's organisation only (no cross-tenant notifications);
+    # neutral wording; never a hardcoded recipient; not silently discarded.
+    recipients = _notification_recipients(db, claim_org)
+    for inv_user in recipients:
         db.add(Notification(
             recipient_id=inv_user.id,
-            message=f"FRAUD ALERT: Claim {claim.claim_id} forwarded for investigation. AI risk: {claim.assessment.risk_score if claim.assessment else 'N/A'}/100.",
+            message=f"Investigation Recommended — Claim Requires Review: {claim.claim_id} forwarded for investigation. AI Risk Assessment Available: {claim.assessment.risk_score if claim.assessment else 'N/A'}/100 (advisory, not a fraud determination).",
             read=False,
         ))
     db.commit()
+    notified = [u.id for u in recipients]
+    if not notified:
+        log_audit_trail(
+            db, current_user, action="CLAIM_NOTIFICATION_NO_RECIPIENT", target=f"Claim:{claim.claim_id}",
+            detail={"note": "no eligible in-org recipient; notification not silently discarded"}
+        )
 
     log_audit_trail(
         db, current_user, action="CLAIM_FORWARDED_TO_INVESTIGATION", target=f"Claim:{claim.claim_id}",
-        detail={"investigation_id": new_inv.id}
+        detail={"investigation_id": new_inv.id, "investigator_id": new_inv.investigator_id,
+                "investigator_assigned": True, "notified_recipients": notified}
     )
     return {
         "message": f"Claim {claim.claim_id} forwarded to Fraud Investigation Department.",
@@ -553,9 +847,11 @@ async def list_claim_notes(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_active_user),
 ):
-    claim = db.query(Claim).filter((Claim.claim_id == claim_id) | (Claim.id == claim_id)).first()
+    claim = db.query(Claim).filter(claim_lookup_filter(claim_id)).first()
     if not claim:
         raise HTTPException(status_code=404, detail="Claim not found.")
+    # Per-claim ownership + organisation isolation before exposing internal notes.
+    assert_claim_access(claim, current_user, db)
     notes = (
         db.query(ClaimNote)
         .filter(ClaimNote.claim_id == claim.id)
@@ -585,11 +881,11 @@ async def add_claim_note(
     note_text = (note_data.get("note") or note_data.get("note_text") or "").strip()
     if not note_text:
         raise HTTPException(status_code=400, detail="Note text is required.")
-    claim = db.query(Claim).filter((Claim.claim_id == claim_id) | (Claim.id == claim_id)).first()
+    claim = db.query(Claim).filter(claim_lookup_filter(claim_id)).first()
     if not claim:
         raise HTTPException(status_code=404, detail="Claim not found.")
-    if current_user.role == RoleEnum.CLAIMS_OFFICER and claim.assigned_officer_id not in (None, current_user.id):
-        raise HTTPException(status_code=403, detail="Not authorised to add notes to this claim.")
+    # Per-claim ownership + organisation isolation before adding an internal note.
+    assert_claim_access(claim, current_user, db, require_owner=True)
 
     new_note = ClaimNote(claim_id=claim.id, user_id=current_user.id, note=note_text, created_at=datetime.now(timezone.utc))
     db.add(new_note)
@@ -612,15 +908,44 @@ async def rescore_claim(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_roles([RoleEnum.CLAIMS_MANAGER, RoleEnum.FRAUD_INVESTIGATOR, RoleEnum.SYSTEM_ADMIN])),
 ):
-    claim = db.query(Claim).filter((Claim.claim_id == claim_id) | (Claim.id == claim_id)).first()
+    claim = db.query(Claim).filter(claim_lookup_filter(claim_id)).first()
     if not claim:
         raise HTTPException(status_code=404, detail="Claim not found.")
 
-    # Execute synchronous re-analysis
-    run_ai_claim_analysis(claim.id)
+    # Per-claim ownership + organisation isolation before rescoring.
+    assert_claim_access(claim, current_user, db)
+
+    # Requirement: AI rescoring must NOT override a manually approved, rejected
+    # or otherwise finalised claim. AI score may update but not human outcome.
+    if claim.status in HUMAN_FINAL_CLAIM_STATUSES:
+        raise HTTPException(
+            status_code=409,
+            detail={"error": "claim_finalised", "status": claim.status,
+                    "note": "Cannot AI-rescore a human-finalised claim; rescoring must not override manual decisions."},
+        )
+
+    # Capture previous AI state for audit; preserve human decisions.
+    prev = claim.assessment
+    prev_score = prev.risk_score if prev else None
+    prev_model = prev.model_version if prev else None
+    human_status_before = claim.status
+
+    # Execute synchronous re-analysis. Carry the tenant into the fresh session
+    # so tenant isolation does not fail closed (org bound explicitly).
+    run_ai_claim_analysis(claim.id, current_user.organisation_id)
     db.refresh(claim)
 
-    log_audit_trail(db, current_user, action="CLAIM_RESCORED", target=f"Claim:{claim.claim_id}")
+    # AI rescoring must not silently override human-finalised status.
+    assert claim.status == human_status_before or claim.status in ("flagged", human_status_before)
+
+    log_audit_trail(
+        db, current_user, action="CLAIM_RESCORED", target=f"Claim:{claim.claim_id}",
+        detail={"previous_risk_score": prev_score, "previous_model_version": prev_model,
+                "new_risk_score": claim.assessment.risk_score if claim.assessment else None,
+                "new_model_version": claim.assessment.model_version if claim.assessment else None,
+                "claim_status_before": human_status_before, "claim_status_after": claim.status,
+                "advisory": True, "human_decision_preserved": claim.status == human_status_before},
+    )
 
     return {
         "message": f"AI Fraud score recalculated for {claim.claim_id}.",
@@ -713,8 +1038,8 @@ async def submit_fnol(
 
     log_audit_trail(
         db, current_user, action="FNOL_REGISTERED", target=f"FNOL:{fnol_ref}",
-        detail={"policy": policy_number, "claimant": claimant_name, "amount": estimated_amount,
-                "queue": triage_queue, "policy_validated": policy_valid}
+        detail={"policy": policy_number, "amount": estimated_amount,
+                "queue": triage_queue, "policy_validated": policy_valid}  # no claimant PII in audit detail
     )
 
     return {

@@ -28,8 +28,10 @@ def assess_claim_fraud(
     # Handle flat features dict passed from older handlers.
     if policy_data is None:
         policy_data = {
-            "policy_number": features.get("policy_number", "POL-UNKNOWN"),
-            "policy_type": features.get("policy_type", "Life"),
+            # no invented policy number; absent stays absent
+            "policy_number": features.get("policy_number"),
+            # never assume unknown policy type is Life
+            "policy_type": features.get("policy_type"),
         }
         # only include keys that are genuinely provided (never fabricate)
         if features.get("effective_date") is not None:
@@ -37,7 +39,7 @@ def assess_claim_fraud(
         if features.get("coverage_amount") is not None:
             policy_data["coverage_amount"] = features.get("coverage_amount")
     if customer_data is None:
-        customer_data = {"customer_id": features.get("customer_id", "CUST-UNKNOWN")}
+        customer_data = {"customer_id": features.get("customer_id")}  # no invented customer id
         # never inject a fake national id; absence -> UNVERIFIED_NATIONAL_IDENTITY
         for key in ("national_id", "date_of_birth", "country", "claimant_age"):
             if features.get(key) is not None:

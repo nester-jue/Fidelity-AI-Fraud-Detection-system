@@ -99,6 +99,7 @@ LEAKAGE_COLUMNS: Tuple[str, ...] = (
     "record_id",              # identifier, not a claim attribute
     "duplicate_claim_flag",   # partly generated from fraud_label; rule engine keeps duplicate detection
     "year",                   # constant 2024 in every supplied dataset
+    "synthetic_indicators",   # ground-truth label source in some datasets; never a feature
 )
 
 UNKNOWN_CATEGORY = "unknown"
@@ -135,9 +136,20 @@ def _parse_date(value: Any) -> Optional[datetime]:
     if not value:
         return None
     if isinstance(value, datetime):
-        return value
+        # normalise to naive so subtraction never mixes naive/aware
+        return value.replace(tzinfo=None) if value.tzinfo is not None else value
     text = str(value).strip()
-    for fmt in ("%Y-%m-%d", "%Y/%m/%d", "%d/%m/%Y", "%Y-%m-%dT%H:%M:%S"):
+    # Accept ISO-8601 with either separator and an optional UTC offset; any
+    # offset suffix is dropped and the wall-clock time is treated as naive so
+    # subtraction never mixes naive/aware datetimes. (`str(datetime)` emits the
+    # space-separated form.) Missing/unparseable values -> None.
+    for fmt in (
+        "%Y-%m-%d",
+        "%Y/%m/%d",
+        "%d/%m/%Y",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%d %H:%M:%S",
+    ):
         try:
             return datetime.strptime(text[:19], fmt)
         except ValueError:
@@ -168,10 +180,6 @@ def _numeric_or_nan(value: Any) -> float:
         return result if math.isfinite(result) else float("nan")
     except (TypeError, ValueError):
         return float("nan")
-
-
-def _default(metadata: Dict[str, Any], name: str, fallback: float) -> float:
-    return _number(metadata.get("defaults", {}).get(name), fallback)
 
 
 # ---------------------------------------------------------------------------
@@ -365,11 +373,12 @@ def build_feature_row_with_status(
             else STATUS_MISSING_IMPUTED
         )
     else:
-        duration = max(0.0, _numeric_or_nan(inception_days))
-        if math.isnan(duration):
+        num_inception = _numeric_or_nan(inception_days)
+        if math.isnan(num_inception):
+            duration = float("nan")
             status["policy_duration_months"] = STATUS_INVALID_IMPUTED
         else:
-            duration = duration / 30.4375
+            duration = max(0.0, num_inception) / 30.4375
             status["policy_duration_months"] = inception_source
 
     # ---- previous_claims_count -------------------------------------------
@@ -564,6 +573,17 @@ def _validate_artefact(artefact: Any) -> Dict[str, Any]:
     columns = metadata.get("feature_columns", list(FEATURE_COLUMNS))
     if not isinstance(columns, (list, tuple)) or not columns:
         raise ValueError("unexpected model artefact format: empty feature_columns")
+    # Honour the feature-set guarantees at LOAD time, not only at promotion:
+    # no target-leakage / outcome / identifier columns, and exact ordered match
+    # to FEATURE_COLUMNS. A leaking or mismatched artefact is rejected honestly
+    # (load_model -> None; rule + isolation engine continues unchanged).
+    leaked = sorted(set(map(str, columns)) & set(LEAKAGE_COLUMNS))
+    if leaked:
+        raise ValueError(f"artefact contains target-leakage feature(s): {leaked}")
+    if list(map(str, columns)) != list(FEATURE_COLUMNS):
+        raise ValueError(
+            f"artefact feature_columns {list(map(str, columns))} != required {list(FEATURE_COLUMNS)}"
+        )
     return artefact
 
 

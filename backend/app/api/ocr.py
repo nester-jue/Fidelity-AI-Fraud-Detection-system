@@ -34,7 +34,14 @@ MAX_FILE_SIZE_MB = settings.MAX_DOCUMENT_SIZE_MB
 
 
 def _claims_visible_to_user(db: Session, user: User):
-    """Returns claim IDs visible to the current user under departmental rules."""
+    """Returns claim IDs visible to the current user under departmental rules.
+
+    Organisation isolation (defense-in-depth, in addition to the ORM tenant
+    filter): when the caller belongs to an organisation, only claims in that
+    same organisation are returned. Legacy single-tenant rows with no
+    organisation on either side are unaffected. No organisation IDs are
+    invented or reassigned.
+    """
     q = db.query(Claim.id)
     if user.role == RoleEnum.CLAIMS_OFFICER:
         q = q.filter(
@@ -47,6 +54,9 @@ def _claims_visible_to_user(db: Session, user: User):
     elif user.role == RoleEnum.FRAUD_INVESTIGATOR:
         inv_claim_ids = db.query(Investigation.claim_id).all()
         q = q.filter(Claim.id.in_([c[0] for c in inv_claim_ids]))
+    user_org = getattr(user, "organisation_id", None)
+    if user_org is not None:
+        q = q.filter(Claim.organisation_id == user_org)
     return [c[0] for c in q.all()]
 
 
@@ -352,6 +362,16 @@ async def get_ocr_document(
     visible_claim_ids = _claims_visible_to_user(db, current_user)
     if current_user.role in (RoleEnum.CLAIMS_OFFICER, RoleEnum.COMPLIANCE_OFFICER, RoleEnum.FRAUD_INVESTIGATOR):
         if doc.claim_id is not None and doc.claim_id not in visible_claim_ids:
+            raise HTTPException(status_code=403, detail="Not authorised to view this document.")
+
+    # Organisation isolation (defense-in-depth): a document scoped to another
+    # organisation is never returned. No organisation IDs are invented.
+    user_org = getattr(current_user, "organisation_id", None)
+    if user_org is not None:
+        doc_org = getattr(doc, "organisation_id", None)
+        claim_org = getattr(doc.claim, "organisation_id", None) if doc.claim else None
+        effective_org = doc_org if doc_org is not None else claim_org
+        if effective_org is not None and effective_org != user_org:
             raise HTTPException(status_code=403, detail="Not authorised to view this document.")
 
     return _serialize_document(doc)

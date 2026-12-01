@@ -27,8 +27,20 @@ export const apiCall = async (path, options = {}) => {
   try {
     const res = await fetch(path, { ...rest, headers, signal: controller.signal });
     if (res.status === 401) {
-      sessionStorage.removeItem('fide_token');
-      window.location.reload();
+      // A 401 from an auth-token request (login / role-switch) must NOT nuke an
+      // existing session or trigger a full reload that bounces back to the
+      // URL/login page. Only treat it as session expiry for authenticated calls.
+      const isAuthToken = path === '/auth/token' || path === '/auth/login'
+        || path.startsWith('/auth/token?') || path.startsWith('/auth/login?');
+      if (!isAuthToken) {
+        const hadToken = !!getToken();
+        sessionStorage.removeItem('fide_token');
+        // Reload only if we actually had a token to clear (avoid a reload loop
+        // that "returns to the URL page"). React re-reads sessionStorage on reload.
+        if (hadToken) {
+          window.location.reload();
+        }
+      }
       throw new Error('Session expired. Please sign in again.');
     }
     return res;

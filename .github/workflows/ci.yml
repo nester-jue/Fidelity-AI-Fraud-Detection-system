@@ -37,6 +37,13 @@ jobs:
       - name: Install test dependencies
         run: python -m pip install pytest httpx
 
+      # Real OCR (Phase 8) needs the Tesseract system binary + pytesseract + Pillow.
+      - name: Install Tesseract OCR + Python bindings
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y tesseract-ocr
+          python -m pip install pytesseract Pillow
+
       - name: Run backend tests
         # Runs from the repository root so tests/ and backend/ are importable.
         run: python -m pytest -q

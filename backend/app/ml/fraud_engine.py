@@ -101,13 +101,25 @@ def isolation_features_from_claim(claim_data: Dict[str, Any],
     amounts = [_num(c, "amount") for c in historical_claims if _num(c, "amount") > 0]
     avg_amt = (sum(amounts) / len(amounts)) if amounts else _num(claim_data, "amount", 0.0) or 1.0
 
-    return {
+    # Missing-value semantics match the supervised layer: missing/invalid
+    # `days_since_inception` is NOT converted to a legitimate 0.0; the feature is
+    # omitted (StatisticalIsolationScorer skips absent/None) so no fabricated
+    # "policy inception today" signal is introduced. No date is invented.
+    _raw_inception = claim_data.get("days_since_inception")
+    features = {
         "claim_amount": _num(claim_data, "amount", 0.0),
         "submission_latency_days": _num(claim_data, "latency_days", 0.0),
         "claim_frequency_30d": _num(claim_data, "claim_frequency_30d", 0.0),
         "customer_amount_ratio": (_num(claim_data, "amount", 0.0) / avg_amt) if avg_amt else 0.0,
-        "days_since_policy_inception": _num(claim_data, "days_since_inception", 0.0),
     }
+    try:
+        if _raw_inception is not None:
+            _inception_num = float(_raw_inception)
+            if _inception_num == _inception_num:  # not NaN
+                features["days_since_policy_inception"] = _inception_num
+    except (TypeError, ValueError):
+        pass
+    return features
 
 
 def isolation_baseline_from_claims(claims: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -186,9 +198,16 @@ class FraudDetectionEngine:
         incident_dt = self._parse_date(claim_data.get("incident_date"))
         submission_dt = self._parse_date(claim_data.get("submission_date")) or datetime.now(timezone.utc)
         effective_dt = self._parse_date(policy_data.get("effective_date"))
-        coverage_amount = _safe_float(policy_data.get("coverage_amount"), 100000.0)
-        if coverage_amount <= 0:
-            coverage_amount = 100000.0
+        # Honesty: coverage-limit check ONLY when a real positive coverage amount
+        # is supplied. NO invented coverage (no `100000.0` default, no `<=0`
+        # fallback). No `Policy.coverage_amount` in schema -> no coverage check.
+        _raw_cov = policy_data.get("coverage_amount")
+        try:
+            coverage_amount = float(_raw_cov) if _raw_cov is not None else 0.0
+        except (TypeError, ValueError):
+            coverage_amount = 0.0
+        if coverage_amount != coverage_amount or coverage_amount <= 0:
+            coverage_amount = 0.0  # missing/invalid/<=0 -> no coverage-limit inference
 
         # ---------------------------------------------------------
         # 1. DUPLICATE CLAIM DETECTION (Exact & Fuzzy)

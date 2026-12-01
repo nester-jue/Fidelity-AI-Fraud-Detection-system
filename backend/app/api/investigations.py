@@ -8,6 +8,7 @@ from sqlalchemy import desc
 from ..services.db import get_db
 from ..models.sqlalchemy_models import Investigation, InvestigationNote, OCRDocument, Claim, User, RoleEnum
 from ..dependencies import get_current_active_user, require_roles, log_audit_trail
+from .claims import claim_lookup_filter
 
 router = APIRouter(prefix="/investigations", tags=["Investigation Case Management"])
 
@@ -57,13 +58,31 @@ async def list_investigations(
         })
     return results
 
+def _eligible_investigator(db, username, claim_org):
+    """Active Fraud Investigator in the claim's own organisation (no cross-tenant)."""
+    return db.query(User).filter(
+        User.username == username,
+        User.role == RoleEnum.FRAUD_INVESTIGATOR,
+        User.is_active == True,
+        User.organisation_id == claim_org,
+    ).first()
+
+
+def _first_active_investigator(db, claim_org):
+    return db.query(User).filter(
+        User.role == RoleEnum.FRAUD_INVESTIGATOR,
+        User.is_active == True,
+        User.organisation_id == claim_org,
+    ).order_by(User.id).first()
+
+
 @router.post("/", summary="Open a new investigation case for a suspicious claim")
 async def create_investigation(
     case_in: InvestigationCreate,
     db: Session = Depends(get_db),
     current_user: User = Depends(require_roles([RoleEnum.FRAUD_INVESTIGATOR, RoleEnum.CLAIMS_MANAGER, RoleEnum.SYSTEM_ADMIN])),
 ):
-    claim = db.query(Claim).filter((Claim.claim_id == case_in.claim_id) | (Claim.id == case_in.claim_id)).first()
+    claim = db.query(Claim).filter(claim_lookup_filter(case_in.claim_id)).first()
     if not claim:
         raise HTTPException(status_code=404, detail="Target claim not found.")
 
@@ -71,11 +90,21 @@ async def create_investigation(
     if existing:
         return {"message": "Investigation case already exists for this claim.", "investigation_id": existing.id}
 
-    investigator = current_user
+    # Restrict investigator selection to active, authorised Fraud Investigators
+    # in the claim's own organisation; never cross-org; never invent assignment.
+    claim_org = getattr(claim, "organisation_id", None)
+    investigator = None
     if case_in.assigned_to_username:
-        assigned = db.query(User).filter(User.username == case_in.assigned_to_username).first()
-        if assigned:
-            investigator = assigned
+        investigator = _eligible_investigator(db, case_in.assigned_to_username, claim_org)
+        if not investigator:
+            raise HTTPException(status_code=422, detail="assigned_to_username must be an active in-org Fraud Investigator.")
+    elif current_user.role == RoleEnum.FRAUD_INVESTIGATOR and current_user.is_active:
+        investigator = current_user
+    else:
+        investigator = _first_active_investigator(db, claim_org)
+    if not investigator:
+        # investigator_id is NOT NULL and no assignment rule exists; do not invent one.
+        raise HTTPException(status_code=409, detail="No eligible in-org Fraud Investigator available; investigation not created.")
 
     new_inv = Investigation(
         claim_id=claim.id,
@@ -85,11 +114,14 @@ async def create_investigation(
         opened_at=datetime.now(timezone.utc),
     )
     db.add(new_inv)
+    claim_old_status = claim.status
     claim.status = "under_investigation"
     db.commit()
     db.refresh(new_inv)
 
     log_audit_trail(db, current_user, action="INVESTIGATION_OPENED", target=f"Investigation:{new_inv.id}", detail={"claim_id": claim.claim_id})
+    log_audit_trail(db, current_user, action="CLAIM_STATUS_UPDATED", target=f"Claim:{claim.claim_id}",
+                    detail={"old_status": claim_old_status, "new_status": claim.status, "actor": current_user.username})
 
     return {
         "message": "Investigation case successfully opened.",
@@ -114,15 +146,21 @@ async def update_investigation(
         if inv.status in ["confirmed_fraud", "cleared"]:
             inv.closed_at = datetime.now(timezone.utc)
             if inv.claim:
+                _prev = inv.claim.status
                 inv.claim.status = "rejected" if inv.status == "confirmed_fraud" else "cleared"
+                log_audit_trail(db, current_user, action="CLAIM_STATUS_UPDATED", target=f"Claim:{inv.claim.claim_id}",
+                                detail={"old_status": _prev, "new_status": inv.claim.status, "actor": current_user.username,
+                                        "investigation_outcome": inv.status, "human_decision": True})
 
     if update_data.notes:
         inv.notes = f"{inv.notes or ''}\n[{datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M')}] {update_data.notes}"
 
     if update_data.reassign_to_username:
-        reassign_user = db.query(User).filter(User.username == update_data.reassign_to_username).first()
-        if reassign_user:
-            inv.investigator_id = reassign_user.id
+        claim_org = getattr(inv.claim, "organisation_id", None) if inv.claim else None
+        reassign_user = _eligible_investigator(db, update_data.reassign_to_username, claim_org)
+        if not reassign_user:
+            raise HTTPException(status_code=422, detail="reassign_to_username must be an active in-org Fraud Investigator.")
+        inv.investigator_id = reassign_user.id
 
     if update_data.evidence_documents is not None:
         # Attach/detach OCR evidence documents (verify they exist and are linked to the claim)
@@ -136,7 +174,11 @@ async def update_investigation(
         inv.status = inv.outcome
         inv.closed_at = datetime.now(timezone.utc)
         if inv.claim:
+            _prev = inv.claim.status
             inv.claim.status = "rejected" if inv.outcome == "confirmed_fraud" else "cleared"
+            log_audit_trail(db, current_user, action="CLAIM_STATUS_UPDATED", target=f"Claim:{inv.claim.claim_id}",
+                            detail={"old_status": _prev, "new_status": inv.claim.status, "actor": current_user.username,
+                                    "investigation_outcome": inv.outcome, "human_decision": True})
 
     db.commit()
     db.refresh(inv)

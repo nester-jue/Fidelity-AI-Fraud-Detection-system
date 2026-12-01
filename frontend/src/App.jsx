@@ -638,18 +638,33 @@ export default function App() {
       formData.append('username', targetUser);
       formData.append('password', targetPass);
 
+      // Use raw fetch (NOT apiCall) so a failed role-switch login can never
+      // clear an existing session or trigger apiCall's 401 window reload.
       const response = await fetch('/auth/token', {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: formData
       });
-      const data = await response.json();
-      if (response.ok) {
-        sessionStorage.setItem('fide_token', data.access_token);
-        setToken(data.access_token);
-        setUser(data.user);
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        // Do not clear the current session or bounce back to the URL/login page.
+        console.error('Role switch login failed', response.status, data && data.detail);
+        return;
       }
+      // MFA: backend returns an enrolment-only token, not an access token.
+      // Don't poison the session with `undefined`; let the user enrol MFA.
+      if (data.mfa_enrollment_required || !data.access_token) {
+        console.warn('MFA enrolment required for', targetUser, '— open My Profile → Multi-factor authentication');
+        return;
+      }
+      sessionStorage.setItem('fide_token', data.access_token);
+      setToken(data.access_token);
+      if (data.user) setUser(data.user);
+      // Land on the correct first tab for the new role (role-guard also enforces this).
+      const sidebar = getSidebar((data.user && data.user.role) || 'claims_officer');
+      setActiveTab(firstVisibleTab(sidebar));
     } catch (err) {
+      // Network/parse error: keep any existing session; never silently reload.
       console.error(err);
     } finally {
       setLoading(false);

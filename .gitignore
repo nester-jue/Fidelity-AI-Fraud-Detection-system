@@ -20,3 +20,20 @@ data/documents/OCR_*.txt
 # OS files
 .DS_Store
 Thumbs.db
+
+# Compiled bytecode / caches (do not commit generated artefacts)
+*.pyc
+__pycache__/
+*.pyo
+
+# Stray session scratch / captured output
+changed-today.txt
+UsersuserAppDataLocalTemp*
+*.tmp
+
+# Model candidate / backup artefacts are produced locally; keep production only
+backend/app/ml/models/backups/
+backend/app/ml/models/fraud_classifier.candidate.joblib
+
+# Local development database; not a source artefact (tests use an ephemeral DB)
+data/frauddb.sqlite

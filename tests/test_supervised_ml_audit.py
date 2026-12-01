@@ -11,6 +11,7 @@ the rule-based engine.
 import math
 import os
 import sys
+from datetime import datetime, timezone
 
 import numpy as np
 import pandas as pd
@@ -696,3 +697,115 @@ def test_assess_claim_fraud_no_fabrication(monkeypatch, tmp_path):
     # no fake national id -> UNVERIFIED_NATIONAL_IDENTITY honestly triggered
     assert "UNVERIFIED_NATIONAL_IDENTITY" in codes
     assert res["supervised_probability"] is None
+
+
+# --------------------------------------------------------------------------
+# 11. Regression tests for audit findings (tz-aware dates, invalid inception,
+#     load-time target-leakage / feature-order guards)
+# --------------------------------------------------------------------------
+def test_parse_date_normalises_tz_aware_to_naive():
+    aware = datetime(2024, 6, 1, 12, 0, tzinfo=timezone.utc)
+    out = supervised._parse_date(aware)
+    assert out is not None and out.tzinfo is None
+    assert out == datetime(2024, 6, 1, 12, 0)
+
+
+def test_tz_aware_incident_with_naive_effective_does_not_crash():
+    """Mixed naive/aware subtraction must not raise (silently disabling scoring)."""
+    claim = _claim(incident_date=datetime(2024, 6, 1, tzinfo=timezone.utc),
+                   submission_date=datetime(2024, 6, 10, tzinfo=timezone.utc))
+    row, status = supervised.build_feature_row_with_status(
+        claim, {"effective_date": "2022-01-01"}, {}, [],
+    )
+    assert math.isfinite(row["policy_duration_months"])
+    assert row["policy_duration_months"] > 0
+    assert math.isfinite(row["reporting_delay_days"])
+    assert status["policy_duration_months"] in ("derived", "provided")
+
+
+def test_space_separated_datetime_string_parsed():
+    out = supervised._parse_date("2024-06-01 00:00:00")
+    assert out == datetime(2024, 6, 1, 0, 0)
+    out2 = supervised._parse_date("2024-06-01 00:00:00+00:00")
+    assert out2 == datetime(2024, 6, 1, 0, 0)
+
+
+def test_invalid_days_since_inception_invalid_imputed_not_zero_provided():
+    """Invalid numeric inception must NOT silently become 0.0 months + 'provided'."""
+    row, status = supervised.build_feature_row_with_status(
+        _claim(days_since_inception="not-a-number"), {}, {}, [],
+    )
+    assert math.isnan(row["policy_duration_months"])
+    assert status["policy_duration_months"] == supervised.STATUS_INVALID_IMPUTED
+    assert status["policy_duration_months"] != supervised.STATUS_PROVIDED
+
+
+def test_invalid_days_since_inception_not_max0_nan():
+    """max(0.0, nan) == 0.0 in Python; ensure NaN is handled BEFORE clamping."""
+    row, _ = supervised.build_feature_row_with_status(
+        _claim(days_since_inception=float("nan")), {}, {}, [],
+    )
+    assert math.isnan(row["policy_duration_months"])
+
+
+def test_negative_days_since_inception_clamped_to_zero():
+    row, status = supervised.build_feature_row_with_status(
+        _claim(days_since_inception=-30), {}, {}, [],
+    )
+    assert row["policy_duration_months"] == pytest.approx(0.0)
+    assert status["policy_duration_months"] != supervised.STATUS_INVALID_IMPUTED
+
+
+def _leaky_artifact(tmp_path, extra_feature):
+    import joblib
+    cols = list(supervised.FEATURE_COLUMNS) + [extra_feature]
+    p = tmp_path / "leaky.joblib"
+    joblib.dump({"pipeline": ConstantPipeline(0.5), "metadata": {"feature_columns": cols}}, p)
+    return str(p)
+
+
+def test_load_rejects_target_leakage_feature(monkeypatch, tmp_path):
+    _reset(monkeypatch, tmp_path, "leaky.joblib")
+    path = _leaky_artifact(tmp_path, "duplicate_claim_flag")
+    monkeypatch.setattr(supervised, "MODEL_PATH", path)
+    supervised.reset_cache()
+    assert supervised.load_model() is None
+    assert supervised.score_claim(_claim()) is None
+    # and year
+    path2 = _leaky_artifact(tmp_path, "year")
+    monkeypatch.setattr(supervised, "MODEL_PATH", path2)
+    supervised.reset_cache()
+    assert supervised.load_model() is None
+    assert supervised.describe_model()["installed"] is False
+
+
+def test_load_rejects_mismatched_feature_order(monkeypatch, tmp_path):
+    import joblib
+    _reset(monkeypatch, tmp_path, "mismatch.joblib")
+    cols = list(supervised.FEATURE_COLUMNS)
+    cols[0], cols[1] = cols[1], cols[0]  # swap order
+    p = tmp_path / "mismatch.joblib"
+    joblib.dump({"pipeline": ConstantPipeline(0.5), "metadata": {"feature_columns": cols}}, p)
+    monkeypatch.setattr(supervised, "MODEL_PATH", str(p))
+    supervised.reset_cache()
+    assert supervised.load_model() is None
+
+
+def test_load_rejects_other_leakage_columns(monkeypatch, tmp_path):
+    _reset(monkeypatch, tmp_path, "leaky2.joblib")
+    for bad in ("fraud_label", "fraud_probability", "fraud_scheme_type",
+                "detection_method", "recovery_amount_usd", "record_id"):
+        path = _leaky_artifact(tmp_path, bad)
+        monkeypatch.setattr(supervised, "MODEL_PATH", path)
+        supervised.reset_cache()
+        assert supervised.load_model() is None, bad
+
+
+def test_installed_artifact_has_exactly_feature_columns():
+    """The real shipped artefact (if present) is leakage-free and ordered."""
+    art = supervised.load_model()
+    if art is None:
+        pytest.skip("no supervised artefact installed in this environment")
+    cols = art["metadata"].get("feature_columns", list(supervised.FEATURE_COLUMNS))
+    assert list(map(str, cols)) == list(supervised.FEATURE_COLUMNS)
+    assert not (set(map(str, cols)) & set(supervised.LEAKAGE_COLUMNS))

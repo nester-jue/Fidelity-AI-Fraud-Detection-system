@@ -128,8 +128,12 @@ def seed_database():
         print(f"Created {len(customers_data)} customers and {len(policies_data)} active insurance policies.")
 
     # 4. Seed Diverse Claims with Authentic Life Assurance Scenarios
-    existing_claims_count = db.query(Claim).count()
-    if existing_claims_count < 10:
+    # Idempotent: re-running on an already-seeded database is a no-op. We key
+    # off a deterministic seed claim_id (not a raw count) so partial/extra
+    # claims can never trigger duplicate inserts; per-scenario checks below
+    # skip anything already present. No existing records are overwritten.
+    seed_anchor_present = db.query(Claim).filter(Claim.claim_id == "CLM-2026-9001").first() is not None
+    if not seed_anchor_present:
         p1 = db.query(Policy).filter(Policy.policy_number == "POL-LIF-801294").first()
         p2 = db.query(Policy).filter(Policy.policy_number == "POL-LIF-918234").first()
         p3 = db.query(Policy).filter(Policy.policy_number == "POL-LIF-102938").first()
@@ -237,6 +241,9 @@ def seed_database():
 
         history_so_far = []
         for sc in scenarios:
+            # Skip any scenario claim that already exists; never overwrite.
+            if db.query(Claim).filter(Claim.claim_id == sc["claim_id"]).first() is not None:
+                continue
             policy_obj = sc["policy"]
             claim = Claim(
                 claim_id=sc["claim_id"],
