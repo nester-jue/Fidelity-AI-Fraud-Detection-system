@@ -35,6 +35,22 @@ _METADATA_LINE_RE = re.compile(
 _PACKAGE_TITLE_RE = re.compile(r"^\s*#+\s*Knowledge Package.*$", re.IGNORECASE)
 
 
+def _package_scaffolding_present(session, document_id: int) -> bool:
+    """True if any stored chunk still carries package scaffolding (i.e. it was
+    ingested before cleaning was applied). Triggers safe re-ingestion."""
+    try:
+        chunks = session.query(KnowledgeChunk).filter(KnowledgeChunk.document_id == document_id).all()
+    except Exception:
+        return False
+    for c in chunks:
+        text = (c.text or "")
+        if _METADATA_LINE_RE.search(text) or _PACKAGE_TITLE_RE.search(text):
+            return True
+        if "knowledge package" in text.lower():
+            return True
+    return False
+
+
 def _strip_package_metadata(content: str) -> str:
     """Remove package scaffolding so internal metadata is NOT indexed as
     knowledge content. Stored `content` is unchanged; only what gets chunked
@@ -101,8 +117,9 @@ def seed_knowledge_packages(
                     existing.title == title
                     and existing.department == dept
                     and (existing.content or "") == content
+                    and not _package_scaffolding_present(session, existing.id)
                 ):
-                    continue  # unchanged
+                    continue  # unchanged + already cleanly chunked
                 # Re-ingest: replace stale chunks with fresh embeddings.
                 session.query(KnowledgeChunk) \
                     .filter(KnowledgeChunk.document_id == existing.id) \

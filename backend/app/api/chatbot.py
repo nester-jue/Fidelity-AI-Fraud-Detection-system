@@ -2693,10 +2693,14 @@ async def send_message(
     # deterministic response (labelled deterministic_fallback) on any failure.
     # Member/role/permission answers are already structured truths; never let an LLM re-answer
     # or restate confidential member info. Skip LLM refinement for these.
-    _MEMBER_ROLE_TYPES = {"role", "member", "self", "permission_check", "member_role_only", "user"}
+    _MEMBER_ROLE_TYPES = {"role", "member", "self", "permission_check", "member_role_only", "user", "restricted", "approval", "escalation", "reports"}
     if (settings.CHATBOT_ENABLED and settings.CHATBOT_LLM_API_KEY and mode == "deterministic"
             and not any(isinstance(s, dict) and s.get("type") in _MEMBER_ROLE_TYPES for s in samples)):
-        llm_text = _call_llm(message, samples, current_user)
+        try:
+            llm_text = _call_llm(message, samples, current_user)
+        except Exception as exc:
+            logger.warning("CHATBOT_LLM_CALL_FAILED: %s", exc)
+            llm_text = None
         if llm_text:
             verified = "\n".join(f"- {json.dumps(s, default=str)}" for s in samples)
             text = llm_text + "\n\nVerified records retrieved by the platform:\n" + (verified or "- None recorded")
