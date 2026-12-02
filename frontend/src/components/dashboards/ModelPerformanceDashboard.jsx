@@ -18,10 +18,15 @@ export default function ModelPerformanceDashboard({ user }) {
       const [d, v, h, r] = await Promise.allSettled([
         api.modelPerformanceDashboard(), api.modelPerformanceVersions(), api.modelPerformanceHistory(), api.listRetrainingRequests(),
       ]);
-      if (d.status === 'fulfilled' && d.value.ok) setData(await d.value.json());
-      if (v.status === 'fulfilled' && v.value.ok) setVersions(await v.value.json());
-      if (h.status === 'fulfilled' && h.value.ok) setHistory(await h.value.json());
-      if (r.status === 'fulfilled' && r.value.ok) setRequests(await r.value.json());
+      // Distinguish technical failure vs unauthorized vs genuinely empty; never fabricate.
+      const ok = (x) => x.status === 'fulfilled' && x.value && x.value.ok;
+      const denied = (x) => x.status === 'fulfilled' && x.value && (x.value.status === 401 || x.value.status === 403);
+      if (ok(d)) { setData(await d.value.json()); }
+      else if (denied(d)) { setError('You are not authorised to view AI model performance metrics.'); }
+      else { setError('Could not load AI model performance data.'); }
+      if (ok(v)) setVersions(await v.value.json());
+      if (ok(h)) setHistory(await h.value.json());
+      if (ok(r)) setRequests(await r.value.json());
     } catch { setError('Could not fetch model performance data.'); }
   }, []);
 

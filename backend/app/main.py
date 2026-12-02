@@ -12,6 +12,7 @@ from .core.config import settings
 from .api import auth, claims, fraud, investigations, dashboard, audit, lookup, users, chatbot
 from .api import ocr, forensics, sample_claim_documents, departmental_dashboards, compliance_reports, management_reports
 # Advanced NEXA Intelligence modules (enterprise upgrade)
+from .api import cro_dashboard
 from .api import (
     fraud_network, claim_timeline, evidence, historical_behavior,
     predictive, zim, model_performance, security, enquiries,
@@ -41,6 +42,30 @@ def _seed_knowledge_packages():
         logger.exception("Knowledge package seeding failed: %s", exc)
 
 
+def _ensure_cro_demo_user():
+    """Idempotently ensure the Chief Risk Officer demo account exists.
+
+    Demo convenience only; NOT a reset, NOT a modification of any other user,
+    NOT a permission change. No-op if `cro` already exists.
+    """
+    try:
+        from .services.db import SessionLocal
+        from .models.sqlalchemy_models import User, RoleEnum
+        from .auth import get_password_hash
+        db = SessionLocal()
+        try:
+            if not db.query(User).filter(User.username == "cro").first():
+                db.add(User(
+                    username="cro", full_name="Chief Risk Officer", email="cro@fidelitylife.co.zw",
+                    hashed_password=get_password_hash("ChiefRisk123!"), role=RoleEnum.CHIEF_RISK_OFFICER, is_active=True,
+                ))
+                db.commit()
+        finally:
+            db.close()
+    except Exception as exc:  # pragma: no cover - defensive; startup continues
+        logger.exception("CRO demo user seeding failed: %s", exc)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Refuse insecure production configuration; never silently fall back to dev defaults.
@@ -48,6 +73,7 @@ async def lifespan(app: FastAPI):
     enforce_production_security(settings)
     # Initialize DB tables on startup
     init_db()
+    _ensure_cro_demo_user()
     # Seed departmental knowledge packages (Phase 5 of the Assistant roadmap)
     _seed_knowledge_packages()
     yield
@@ -123,7 +149,8 @@ app.include_router(historical_behavior.router)  # Phase 5 — Historical behavio
 app.include_router(predictive.router)           # Phase 11 — Predictive monitoring
 app.include_router(zim.router)                  # Phase 9 — Zimbabwe intelligence
 app.include_router(model_performance.router)    # Phase 13 — AI model performance
-app.include_router(security.router)             # Enterprise Security Centre
+app.include_router(security.router)
+app.include_router(cro_dashboard.router)  # CRO Executive Risk Dashboard (read-only)             # Enterprise Security Centre
 app.include_router(enquiries.router)            # Public product enquiries
 
 # Mount static web dashboard

@@ -20,6 +20,7 @@ import {
   AIAssistantPanel,
 } from './components/panels/DepartmentExtras.jsx';
 import ExecutiveDashboard from './components/dashboards/ExecutiveDashboard.jsx';
+import ChiefRiskOfficerDashboard from './components/dashboards/ChiefRiskOfficerDashboard.jsx';
 import ComplianceDashboard from './components/dashboards/ComplianceDashboard.jsx';
 import FraudInvestigationDashboard from './components/dashboards/FraudInvestigationDashboard.jsx';
 import AdminDashboard from './components/dashboards/AdminDashboard.jsx';
@@ -133,6 +134,7 @@ const ROLE_SIDEBAR = {
   //    Risk Patterns, Risk Concentration, AI Model Performance, Risk Reports,
   //    Notifications, AI Assistant, My Profile.
   chief_risk_officer: [
+    { id: 'cro-dashboard', label: 'Executive Risk Dashboard', icon: ShieldAlert, section: 'Risk Intelligence' },
     { id: 'risk-dashboard', label: 'Risk Dashboard', icon: HeartPulse, section: 'Risk Intelligence' },
     { id: 'enterprise-risk-overview', label: 'Enterprise Risk Overview', icon: ShieldAlert, section: 'Risk Intelligence' },
     { id: 'fraud-risk-exposure', label: 'Fraud Risk Exposure', icon: AlertTriangle, section: 'Risk Intelligence' },
@@ -1264,7 +1266,8 @@ export default function App() {
                 <button type="button" onClick={() => switchRole('investigator', 'Investigate123!')} className="p-2 border rounded-lg text-left hover:bg-slate-50 font-semibold text-slate-700">Fraud Investigator</button>
                 <button type="button" onClick={() => switchRole('claims.manager', 'ManagerPass123!')} className="p-2 border rounded-lg text-left hover:bg-slate-50 font-semibold text-slate-700">Claims Manager</button>
                 <button type="button" onClick={() => switchRole('compliance', 'Compliance123!')} className="p-2 border rounded-lg text-left hover:bg-slate-50 font-semibold text-slate-700">Compliance Officer</button>
-                <button type="button" onClick={() => switchRole('executive', 'Executive123!')} className="p-2 border rounded-lg text-left hover:bg-slate-50 font-semibold text-slate-700">Executive / CRO</button>
+                <button type="button" onClick={() => switchRole('executive', 'Executive123!')} className="p-2 border rounded-lg text-left hover:bg-slate-50 font-semibold text-slate-700">Executive</button>
+                <button type="button" onClick={() => switchRole('cro', 'ChiefRisk123!')} className="p-2 border rounded-lg text-left hover:bg-slate-50 font-semibold text-slate-700">Chief Risk Officer</button>
                 <button type="button" onClick={() => switchRole('admin', 'AdminPass123!')} className="p-2 border rounded-lg text-left hover:bg-slate-50 font-semibold text-slate-700">System Admin</button>
               </div>
             </div>}
@@ -1403,6 +1406,7 @@ export default function App() {
                     'investigator': 'Investigate123!',
                     'compliance': 'Compliance123!',
                     'executive': 'Executive123!',
+                    'cro': 'ChiefRisk123!',
                   };
                   switchRole(e.target.value, passMap[e.target.value] || 'AdminPass123!');
                 }}
@@ -1412,7 +1416,8 @@ export default function App() {
                 <option value="claims.manager" className="bg-white text-[#222222]">Claims Manager</option>
                 <option value="investigator" className="bg-white text-[#222222]">Fraud Investigator</option>
                 <option value="compliance" className="bg-white text-[#222222]">Compliance Officer</option>
-                <option value="executive" className="bg-white text-[#222222]">Executive / CRO</option>
+                <option value="executive" className="bg-white text-[#222222]">Executive</option>
+                <option value="cro" className="bg-white text-[#222222]">Chief Risk Officer</option>
                 <option value="admin" className="bg-white text-[#222222]">System Admin</option>
               </select>
             </div>}
@@ -2363,6 +2368,7 @@ export default function App() {
         {activeTab === 'policy-verification' && <PolicyVerificationPanel user={user} />}
         {activeTab === 'regulatory-monitoring' && <RegulatoryMonitoringPanel user={user} />}
         {activeTab === 'fraud-trends' && <FraudTrendsPanel user={user} />}
+        {activeTab === 'cro-dashboard' && user?.role === 'chief_risk_officer' && <ChiefRiskOfficerDashboard user={user} onNavigate={setActiveTab} />}
         {activeTab === 'risk-dashboard' && <RiskDashboardPanel user={user} />}
         {activeTab === 'enterprise-risk-overview' && <EnterpriseRiskOverviewPanel user={user} />}
         {activeTab === 'fraud-risk-exposure' && <FraudRiskExposurePanel user={user} />}

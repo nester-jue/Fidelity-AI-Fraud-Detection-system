@@ -643,24 +643,27 @@ export function RiskConcentrationPanel({ user }) {
 }
 
 export function RiskReportsPanel({ user }) {
-  const fetcher = () => Promise.allSettled([api.getManagementReports(), api.generateComplianceReport()]).then(res => {
-    const reports = res[0].status === 'fulfilled' && res[0].value.ok ? res[0].value.json().catch(() => []) : [];
-    return Array.isArray(reports) ? reports : [];
-  });
+  // READ-ONLY. Lists reports the caller is authorised to see. Does NOT trigger
+  // report generation on mount (no mutation); generation requires backend RBAC
+  // (management-reports: MANAGEMENT/SYSTEM_ADMIN; compliance-reports:
+  // COMPLIANCE_OFFICER/SYSTEM_ADMIN) and is NOT available to CRO here.
+  const fetcher = () => api.getManagementReports().then(r => (r.ok ? r.json() : [])).then(d => (Array.isArray(d) ? d : []));
   const { items, loading, error, retry } = useList(fetcher);
   if (loading) return <PanelLoading />;
   if (error) return <PanelError error={error} onRetry={retry} />;
+  const list = items || [];
   return (
     <div className="space-y-6 max-w-3xl">
       <div><h1 className="text-2xl font-extrabold text-slate-900">Risk Reports</h1><p className="text-xs text-slate-500 mt-0.5">Generated reports related to enterprise risk, fraud exposure and risk monitoring</p></div>
-      {items.length === 0 ? <PanelEmpty title="No risk reports available" note="No published risk reports are currently available in the report repository." /> : (
+      <p className="text-[11px] text-slate-500">Read-only view. Report generation/download requires the existing authorised roles and is not available to the CRO oversight role; nothing is fabricated.</p>
+      {list.length === 0 ? <PanelEmpty title="No risk reports available" note="No published risk reports are currently available in the report repository." /> : (
         <div className="bg-white rounded-2xl border border-slate-200 shadow-sm">
-          <div className="px-6 py-4 bg-slate-50 border-b border-slate-100 text-xs font-extrabold uppercase tracking-wider text-slate-600">Risk Reports ({items.length})</div>
+          <div className="px-6 py-4 bg-slate-50 border-b border-slate-100 text-xs font-extrabold uppercase tracking-wider text-slate-600">Risk Reports ({list.length})</div>
           <ul className="divide-y divide-slate-100">
-            {items.map((r, i) => (
-              <li key={i} className="px-6 py-4 text-xs font-medium text-slate-700 flex justify-between items-center">
-                <span>{r?.name || r?.report_type || `Report ${i + 1}`}</span>
-                <span className="text-[10px] font-bold text-slate-500 uppercase">{r?.status || r?.type || ''}</span>
+            {list.map((r, i) => (
+              <li key={r.id ?? i} className="px-6 py-4 text-xs font-medium text-slate-700 flex justify-between items-center">
+                <span>{r?.title || r?.report_type || `Report ${i + 1}`}</span>
+                <span className="text-[10px] font-bold text-slate-500 uppercase">{r?.report_type || ''}{r?.period_start ? ` · ${String(r.period_start).slice(0, 10)}` : ''}</span>
               </li>
             ))}
           </ul>

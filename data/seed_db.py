@@ -74,10 +74,33 @@ def seed_database():
                 role=RoleEnum.MANAGEMENT,
                 is_active=True,
             ),
+            User(
+                username="cro",
+                full_name="Chief Risk Officer",
+                email="cro@fidelitylife.co.zw",
+                hashed_password=get_password_hash("ChiefRisk123!"),
+                role=RoleEnum.CHIEF_RISK_OFFICER,
+                is_active=True,
+            ),
         ]
         db.add_all(users)
         db.commit()
         print(f"Created {len(users)} enterprise demonstration users across all roles.")
+
+    # Idempotently ensure a Chief Risk Officer demo account exists on already-
+    # seeded databases. Does NOT reset the database, modify any other user,
+    # or overwrite an existing 'cro' account.
+    if not db.query(User).filter(User.username == "cro").first():
+        db.add(User(
+            username="cro",
+            full_name="Chief Risk Officer",
+            email="cro@fidelitylife.co.zw",
+            hashed_password=get_password_hash("ChiefRisk123!"),
+            role=RoleEnum.CHIEF_RISK_OFFICER,
+            is_active=True,
+        ))
+        db.commit()
+        print("Ensured Chief Risk Officer demo account: cro.")
 
     # 3. Seed Customers & Policies
     if db.query(Customer).count() < 5:
@@ -346,6 +369,7 @@ def seed_database():
     print("  • Fraud Investigator:   investigator / Investigate123!")
     print("  • Compliance Officer:   compliance / Compliance123!")
     print("  • Executive Management: executive / Executive123!")
+    print("  • Chief Risk Officer:   cro / ChiefRisk123!")
     print("=" * 65)
 
 if __name__ == "__main__":
