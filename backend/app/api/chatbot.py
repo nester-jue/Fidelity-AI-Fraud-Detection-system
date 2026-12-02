@@ -57,6 +57,7 @@ from ..models.sqlalchemy_models import (
     User,
 )
 from ..services.db import get_db
+from ..services import member_intelligence as member_intel
 from ..services.knowledge import add_chunks, add_document, get_provider, list_documents, search
 from ..services.knowledge.provider import KnowledgeSource
 from ..services import (
@@ -992,21 +993,24 @@ def _management_reports_handler(db: Session, user: User, message: str = "") -> T
 
 def _users_handler(db: Session, user: User, message: str = "") -> Tuple[str, List[Dict[str, Any]]]:
     counts = db.query(User.role, func.count()).group_by(User.role).all()
+    total = db.query(User).count()
     active = db.query(User).filter(User.is_active == True).count()
     depts = sorted(d[0] for d in db.query(User.department).filter(User.department.isnot(None)).distinct().all())
     samples: List[Dict[str, Any]] = []
     lines = [
         "System user counts: " + (", ".join(f"{r.value}: {c}" for r, c in counts) or "none") + ".",
-        f"Active users: {active}.",
+        f"Registered members total: {total}; active: {active}; deactivated: {total - active}.",
         "Departments: " + (", ".join(depts) if depts else "none recorded") + ".",
+        "Live from the user database; no invented members; credentials are never disclosed.",
     ]
-    users = db.query(User).order_by(User.username).limit(25).all()
+    users = db.query(User).order_by(User.username).limit(50).all()
     lines.append(f"Users ({len(users)} shown):")
     for u in users:
-        lines.append(f"  • {u.full_name or u.username} — {u.role.value} — {u.department or 'n/a'} — {u.username}")
-        samples.append({"type": "user", "username": u.username, "role": u.role.value, "department": u.department})
-    return "\n".join(lines), samples
-
+        status_txt = "active" if u.is_active else "DEACTIVATED"
+        lines.append(f"  - {u.full_name or u.username} - {u.role.value} - {u.department or 'n/a'} - {u.username} - {status_txt}")
+        samples.append({"type": "user", "username": u.username, "role": u.role.value,
+                        "department": u.department, "is_active": bool(u.is_active)})
+    return chr(10).join(lines), samples
 
 _COMMON_WORD = {"customer", "customers", "policy", "policies", "policyholder", "the", "a", "my", "me",
                 "is", "are", "status", "details", "info", "tell", "show", "about", "who", "what", "their", "him", "her"}
@@ -1455,6 +1459,685 @@ _HANDLERS = {
 }
 
 
+# ---------------------------------------------------------------------------
+# Registered-member & role intelligence (structured retrieval + role awareness)
+#
+# The assistant understands ONLY members registered in this application's
+# existing user management (the live `users` table + RoleEnum RBAC). Sources
+# of truth: app.models (User/RoleEnum), app.dependencies (require_roles /
+# require_department / DEPARTMENT_BY_ROLE), this module's ROLE_CAPABILITIES,
+# verified knowledge packages, and actual workspace modules. Nothing is
+# invented; unknown roles/members/information are answered honestly.
+# Backend authorisation is enforced independently on every real endpoint -
+# this intelligence explains permissions, it never grants them.
+# ---------------------------------------------------------------------------
+
+_ROLE_PHRASE_RE_CACHE: Optional[str] = None
+
+
+def _role_phrases() -> List[str]:
+    phrases = set(member_intel.registered_roles())
+    phrases |= {k.replace("_", " ") for k in member_intel.registered_roles()}
+    phrases |= {v.lower() for v in member_intel.ROLE_NAME.values()}
+    phrases |= set(member_intel.ROLE_ALIASES.keys())
+    phrases |= set(member_intel.CLOSEST_REGISTERED_ROLES.keys())
+    return sorted(phrases, key=len, reverse=True)
+
+
+def _role_regex() -> str:
+    global _ROLE_PHRASE_RE_CACHE
+    if _ROLE_PHRASE_RE_CACHE is None:
+        _ROLE_PHRASE_RE_CACHE = "(" + "|".join(re.escape(p) for p in _role_phrases()) + ")"
+    return _ROLE_PHRASE_RE_CACHE
+
+
+def _role_of_caller(user: User) -> str:
+    return user.role.value if isinstance(user.role, RoleEnum) else str(user.role)
+
+
+def _render_role(role_key: str, user: User, db: Optional[Session] = None, message: str = "") -> Tuple[str, List[Dict[str, Any]]]:
+    """Full structured answer about an actual registered role."""
+    d = member_intel.role_definition(role_key)
+    if d is None:
+        return _unknown_role_answer(role_key), []
+    caps = ROLE_CAPABILITIES.get(RoleEnum(role_key), [])
+    depts = member_intel.DEPARTMENT_BY_ROLE.get(RoleEnum(role_key), [])
+    if RoleEnum(role_key) == RoleEnum.SYSTEM_ADMIN:
+        depts = ["Claims", "Executive", "Compliance", "Investigations", "Risk", "IT"]
+    is_me = _role_of_caller(user) == role_key
+    lines = [
+        f"Role: {d['role_name']} (`{d['role_key']}`)" + (" — your current role." if is_me else ""),
+        f"Description: {d['description']}",
+        f"Departmental/organisational scope: {', '.join(depts) if depts else 'not restricted to one department / not recorded'}.",
+        "Primary responsibilities:",
+    ]
+    lines += [f"  - {r}" for r in d["primary_responsibilities"]]
+    lines.append("Available modules (workspace): " + ", ".join(d["available_modules"]) + ".")
+    lines.append("Permitted actions (actual RBAC):")
+    lines += [f"  - {a}" for a in _permitted_actions_for(role_key, caps)]
+    lines.append("Restricted actions: " + _restricted_summary(role_key))
+    lines.append(f"Approval authority: {d['approval_authority']}")
+    lines.append("Reporting responsibilities:")
+    lines += [f"  - {r}" for r in d["reporting_responsibilities"]]
+    lines.append(f"Relationship with other roles: {d['relationship_with_other_roles']}")
+    sample = {
+        "type": "role",
+        "role": d["role_key"],
+        "role_name": d["role_name"],
+        "assistant_capabilities": caps,
+        "source": "RoleEnum + require_roles RBAC + verified knowledge packages",
+    }
+    # Requirement 7: also retrieve approved knowledge (RAG) for this role.
+    kb_extra = ""
+    kb_samples: List[Dict[str, Any]] = []
+    try:
+        kb_sources = _kb_retrieve(user, message or d["role_name"])
+        if kb_sources:
+            kb_extra = "\n\n" + _format_kb_sources(kb_sources)
+            kb_samples = _kb_samples(kb_sources)
+    except Exception:
+        kb_extra = ""
+    return "\n".join(lines) + kb_extra, [sample] + kb_samples
+
+
+
+def _permitted_actions_for(role_key: str, caps: List[str]) -> List[str]:
+    """Actual permitted actions, grounded in PERMISSION_ACTIONS + capabilities."""
+    actions = [f"Assistant capability: {c}" for c in caps]
+    for key, spec in member_intel.PERMISSION_ACTIONS.items():
+        if member_intel.can_perform(role_key, key):
+            actions.append(f"{spec['label']} (source: {spec['source']})")
+    if not actions:
+        return ["Any authenticated active member's baseline access only."]
+    return actions
+
+
+def _restricted_summary(role_key: str) -> str:
+    blocked = [spec["label"] for key, spec in member_intel.PERMISSION_ACTIONS.items()
+               if not member_intel.can_perform(role_key, key)]
+    parts = []
+    if not member_intel.can_perform(role_key, "approve_claims"):
+        parts.append("cannot approve claims")
+    if not member_intel.can_perform(role_key, "manage_users"):
+        parts.append("cannot manage users or change roles/permissions")
+    if not member_intel.can_perform(role_key, "view_audit_logs"):
+        parts.append("cannot view audit logs")
+    if blocked:
+        parts.append("no access to: " + ", ".join(sorted(set(blocked))))
+    parts.append("credentials/secrets are never disclosed")
+    parts.append("restricted activities cannot be obtained conversationally; backend RBAC re-enforces every action")
+    return "; ".join(parts)
+
+
+def _unknown_role_answer(queried: str) -> str:
+    roles = member_intel.registered_roles()
+    closest = member_intel.closest_registered_roles(queried)
+    lines = [
+        f"'{queried}' is not a registered role in this application. Nothing has been invented.",
+        f"Registered roles are: {', '.join(roles)}.",
+    ]
+    if closest:
+        lines.append("Closest registered roles (by actual capability, not a renamed match): "
+                     + ", ".join(closest) + ".")
+    lines.append("Only registered members holding one of these roles have access; "
+                 "employment alone grants nothing. Ask about a specific registered role for its actual permissions.")
+    return "\n".join(lines)
+
+
+def _render_roles_list(user: User, db: Session) -> Tuple[str, List[Dict[str, Any]]]:
+    """List every actual registered role + live member counts per role."""
+    roles = member_intel.registered_roles()
+    counts = {r: 0 for r in roles}
+    active_counts = {r: 0 for r in roles}
+    for u in member_intel.list_members(db):
+        key = _role_of_caller(u)
+        counts[key] = counts.get(key, 0) + 1
+        if u.is_active:
+            active_counts[key] = active_counts.get(key, 0) + 1
+    lines = [f"{len(roles)} registered roles in this application (source: RoleEnum + RBAC; no invented roles):"]
+    samples = []
+    for r in roles:
+        d = member_intel.role_definition(r) or {}
+        lines.append(
+            f"- {d.get('role_name', r)} (`{r}`): {d.get('description', '')} "
+            f"[registered members: {counts.get(r, 0)}, active: {active_counts.get(r, 0)}]"
+        )
+        samples.append({"type": "role", "role": r, "role_name": d.get("role_name", r),
+                        "member_count": counts.get(r, 0), "active_count": active_counts.get(r, 0)})
+    lines.append("Only these roles exist; individual member details are confidential "
+                 "(self or System Administrator only); ask about any role for its actual responsibilities and permissions.")
+    return "\n".join(lines), samples
+
+
+def _render_self(user: User, db: Session) -> Tuple[str, List[Dict[str, Any]]]:
+    """Role-aware answer about the authenticated caller (own data only)."""
+    view = member_intel.member_view(user, viewer=user)
+    role_key = view["role"]
+    d = member_intel.role_definition(role_key) or {}
+    caps = ROLE_CAPABILITIES.get(RoleEnum(role_key), [])
+    name = view["full_name"] or view["username"]
+    lines = [
+        f"You are {name} (username '{view['username']}').",
+        f"Role: {view['role_name']} (`{role_key}`).",
+        f"Department recorded: {view['department'] or 'not recorded'}; "
+        f"permitted departments: {', '.join(view['permitted_departments']) or 'none recorded'}.",
+        f"Account active: {view['is_active']}.",
+    ]
+    if view.get("email"):
+        lines.append(f"Email on record: {view['email']}.")
+    lines.append(f"Your role responsibilities: {d.get('description', '')}")
+    lines.append("Your primary responsibilities:")
+    lines += [f"  - {r}" for r in d.get("primary_responsibilities", [])]
+    lines.append("Your available modules: " + ", ".join(d.get("available_modules", [])) + ".")
+    lines.append(f"Your permitted actions: {d.get('approval_authority', '')}")
+    lines.append(f"Assistant capabilities enabled for your role: {', '.join(caps)}.")
+    lines.append("What you can do here depends on your current role and the backend RBAC on each endpoint; "
+                 "this assistant never elevates permissions.")
+    return "\n".join(lines), [{"type": "self", **{k: view[k] for k in ('id', 'username', 'role', 'department', 'is_active')}}]
+
+
+def _render_restricted(user: User) -> Tuple[str, List[Dict[str, Any]]]:
+    """What the caller is NOT authorised to do (actual RBAC; nothing invented)."""
+    view = member_intel.member_view(user, viewer=user)
+    role_key = view["role"]
+    d = member_intel.role_definition(role_key) or {}
+    blocked = [spec["label"] for k, spec in member_intel.PERMISSION_ACTIONS.items()
+               if not member_intel.can_perform(role_key, k)]
+    lines = [f"For your role ({view['role_name']}), you are NOT authorised to:"]
+    if blocked:
+        lines += ["  - " + b for b in sorted(set(blocked))]
+    lines.append("Restriction summary: " + _restricted_summary(role_key))
+    lines.append("What you CAN do is limited to your actual RBAC permissions; backend enforcement is authoritative. "
+                 "Restricted information cannot be obtained through conversation.")
+    if d.get("approval_authority"):
+        lines.append("Your approval authority: " + d["approval_authority"])
+    return "\n".join(lines), [{"type": "restricted", "role": role_key}]
+
+
+def _render_approval(user: User) -> Tuple[str, List[Dict[str, Any]]]:
+    """Which activities require approval for the caller's role."""
+    view = member_intel.member_view(user, viewer=user)
+    role_key = view["role"]
+    d = member_intel.role_definition(role_key) or {}
+    can_approve = member_intel.can_perform(role_key, "approve_claims")
+    lines = ["Approval authority for your role (" + view["role_name"] + "):"]
+    lines.append("  - " + d.get("approval_authority", "see role definition"))
+    lines.append("Claim approval: " + ("you MAY approve claims where permitted by per-claim ownership and backend RBAC."
+                                        if can_approve else
+                                        "you may NOT approve claims for payment; approval requires the actual permitted role "
+                                        "(claims_officer / claims_manager / system_admin) and human review."))
+    lines.append("Consequential actions always require human review; this assistant never approves/rejects claims, "
+                 "alters evidence, or closes investigations. Backend RBAC is authoritative.")
+    return "\n".join(lines), [{"type": "approval", "role": role_key, "approve_claims": can_approve}]
+
+
+def _render_escalation(user: User) -> Tuple[str, List[Dict[str, Any]]]:
+    """When to escalate + who to report to (role-level; nothing invented)."""
+    view = member_intel.member_view(user, viewer=user)
+    role_key = view["role"]
+    d = member_intel.role_definition(role_key) or {}
+    lines = ["Escalation & reporting for your role (" + view["role_name"] + "):"]
+    reps = d.get("reporting_responsibilities", [])
+    if reps:
+        lines.append("Reporting / escalation responsibilities:")
+        lines += ["  - " + r for r in reps]
+    if d.get("relationship_with_other_roles"):
+        lines.append("Relationship with other roles: " + d["relationship_with_other_roles"])
+    lines.append("Exact reporting lines are only those recorded above; no extra manager/reporting-line is invented. "
+                 "If nothing is recorded for your case, escalate through your actual departmental process.")
+    return "\n".join(lines), [{"type": "escalation", "role": role_key}]
+
+
+def _render_reports(user: User) -> Tuple[str, List[Dict[str, Any]]]:
+    """Reports / dashboards relevant to the caller's role (actual modules + RBAC)."""
+    view = member_intel.member_view(user, viewer=user)
+    role_key = view["role"]
+    d = member_intel.role_definition(role_key) or {}
+    lines = ["Reports & dashboards relevant to your role (" + view["role_name"] + "):"]
+    lines.append("Available modules: " + ", ".join(d.get("available_modules", [])) + ".")
+    lines.append("Reporting responsibilities: " + "; ".join(d.get("reporting_responsibilities", [])))
+    lines.append("Management reports: " + ("permitted" if member_intel.can_perform(role_key, "management_reports") else "not permitted for your role"))
+    lines.append("Compliance reports: " + ("permitted" if member_intel.can_perform(role_key, "compliance_reports") else "not permitted for your role"))
+    lines.append("Audit logs: " + ("permitted" if member_intel.can_perform(role_key, "view_audit_logs") else "not permitted for your role"))
+    lines.append("Executive/oversight dashboards: " + ("permitted" if member_intel.can_perform(role_key, "executive_dashboards") else "not permitted for your role"))
+    lines.append("Only reports/dashboards your role is authorised for are available; backend RBAC is authoritative.")
+    return "\n".join(lines), [{"type": "reports", "role": role_key}]
+
+
+def _render_permission(role_query: str, rest: str, db: Session, user: User) -> Tuple[str, List[Dict[str, Any]]]:
+    """'Can X do Y?' — check ACTUAL permissions; no invention."""
+    role_key = member_intel.resolve_role(role_query)
+    member_note = None
+    if role_key is None:
+        # Maybe X is a registered member; check their CURRENT role.
+        member = member_intel.find_member(db, role_query)
+        if member is None:
+            return _unknown_role_answer(role_query), []
+        # A member's individual record AND their assigned role are confidential;
+        # only answer member-specific permission questions to self or admins.
+        if not (member_intel.is_admin(user) or member.id == user.id):
+            return ("Individual member permissions are confidential; only that member or a System "
+                    "Administrator can check a member's assigned role/permissions. I can answer whether "
+                    "a registered ROLE is permitted to do something."), []
+        role_key = _role_of_caller(member)
+        if not member.is_active:
+            member_note = (" NOTE: this member's account is DEACTIVATED; they cannot authenticate, "
+                           "and their permissions are inactive until reactivated by a System Administrator.")
+    role_name = member_intel.role_label(role_key)
+    action = member_intel.match_permission_action(rest)
+    samples = [{"type": "permission_check", "role": role_key}]
+    if action is None:
+        d = member_intel.role_definition(role_key) or {}
+        lines = [
+            f"I can't map that to a specific backend permission, so I won't guess.",
+            f"For {role_name}, actual approval authority is: {d.get('approval_authority', 'see role definition')}",
+            "Permitted actions: " + "; ".join(spec["label"] for k, spec in member_intel.PERMISSION_ACTIONS.items()
+                                               if member_intel.can_perform(role_key, k)),
+        ]
+        return "\n".join(lines), samples
+    expl = member_intel.permission_explanation(role_key, action)
+    samples[0].update(expl)
+    verdict = "YES" if expl["permitted"] else "NO"
+    lines = [f"{verdict} — {role_name} {'is' if expl['permitted'] else 'is not'} permitted to {expl['label'].lower()}."]
+    lines.append(f"Actual source of truth: {expl['source']}")
+    if not expl["permitted"]:
+        lines.append("Restricted activity; the backend would reject this with 403. "
+                     "It cannot be obtained conversationally.")
+    if member_note:
+        lines.append(member_note)
+    lines.append("Nothing is inferred beyond the real RBAC; the assistant itself never performs consequential actions.")
+    return "\n".join(lines), samples
+
+
+def _render_compare(a_query: str, b_query: str) -> Tuple[str, List[Dict[str, Any]]]:
+    """Compare two queried roles using ACTUAL registered role definitions."""
+    a_key = member_intel.resolve_role(a_query)
+    b_key = member_intel.resolve_role(b_query)
+    samples: List[Dict[str, Any]] = []
+    sections: List[str] = []
+    for label, key, raw in (("Role A", a_key, a_query), ("Role B", b_key, b_query)):
+        if key is None:
+            cleaned = raw.strip().lower().strip(chr(39) + chr(34))
+            for article in ("an ", "a ", "the "):
+                if cleaned.startswith(article):
+                    cleaned = cleaned[len(article):].strip()
+            closest = member_intel.closest_registered_roles(cleaned)
+            msg = f"{label}: '{cleaned}' is NOT a registered role in this application."
+            if closest:
+                msg += " Closest registered roles (by actual capability, not a renamed match): " + ", ".join(closest) + "."
+            sections.append(msg)
+        else:
+            d = member_intel.role_definition(key) or {}
+            caps_desc = "; ".join(_permitted_actions_for(key, ROLE_CAPABILITIES.get(RoleEnum(key), [])))
+            sections.append(
+                f"{label}: {d['role_name']} (`{key}`)\n"
+                f"  Description: {d['description']}\n"
+                f"  Primary responsibilities: {'; '.join(d['primary_responsibilities'][:6])}\n"
+                f"  Permitted actions: {caps_desc}\n"
+                f"  Approval authority: {d['approval_authority']}\n"
+                f"  Restricted: {_restricted_summary(key)}\n"
+                f"  Relationship with other roles: {d['relationship_with_other_roles']}"
+            )
+            samples.append({"type": "role", "role": key, "role_name": d["role_name"]})
+    if a_key is None or b_key is None:
+        sections.append("Registered roles are: " + ", ".join(member_intel.registered_roles()) +
+                        ". Unregistered titles have no permissions in this application; nothing is invented.")
+    header = f"Comparison (actual registered roles, no invented permissions):"
+    return header + "\n" + "\n".join(sections), samples
+
+
+def _render_member(db: Session, user: User, name: str, kind: str) -> Tuple[str, List[Dict[str, Any]]]:
+    """Individual member lookup. Confidential; honest when unknown.
+
+    kind: 'who' | 'role' | 'active' | 'registered'
+    """
+    member = member_intel.find_member(db, name)
+    is_self = member is not None and member.id == user.id
+    # Individual member information is restricted to self + System Administrator.
+    if member is not None and not (member_intel.is_admin(user) or is_self):
+        return ("I can't share individual member information with your current role. "
+                "Only registered members themselves or a System Administrator can view member records. "
+                "Role-level information is available for every registered role."), []
+    if member is None:
+        # Unknown member: honest; ALSO check whether it's actually a role name.
+        role_key = member_intel.resolve_role(name)
+        if role_key is not None and kind in ("who", "role"):
+            return _render_role(role_key, user)
+        return (f"No registered member named '{name}' exists in this application. "
+                "Only members registered in the system's user management have access; nothing is invented. "
+                "Registered roles are: " + ", ".join(member_intel.registered_roles()) + "."), []
+    view = member_intel.member_view(member, viewer=user)
+    # add authorised activity counts (system activity records where authorised)
+    if member_intel.is_admin(user) or is_self:
+        try:
+            from ..models.sqlalchemy_models import AuditLog, Claim, Investigation
+            view["activity"] = {
+                "audit_events": db.query(AuditLog).filter(AuditLog.user_id == member.id).count(),
+                "assigned_claims": db.query(Claim).filter(Claim.assigned_officer_id == member.id).count(),
+                "investigations_assigned": db.query(Investigation).filter(Investigation.investigator_id == member.id).count(),
+            }
+        except Exception:
+            view["activity"] = None
+    if kind in ("active", "registered"):
+        active_txt = "ACTIVE" if view["is_active"] else "DEACTIVATED (inactive; cannot authenticate)"
+        reg = "registered member" if view else ""
+        return (f"'{view['full_name'] or view['username']}' (username '{view['username']}') is a {reg} with status: {active_txt}. "
+                f"Role: {view['role_name']}."), [{"type": "member", **{k: view.get(k) for k in ('id','username','role','is_active')}}]
+    lines = [
+        f"Registered member: {view['full_name'] or view['username']} (username '{view['username']}').",
+        f"Role: {view['role_name']} (`{view['role']}`).",
+        f"Department recorded: {view['department'] or 'not recorded'}; permitted departments: "
+        f"{', '.join(view['permitted_departments']) or 'none'}.",
+        f"Active: {view['is_active']}.",
+    ]
+    if view.get("email"):
+        lines.append(f"Email: {view['email']}.")
+    lines.append(f"Reporting relationship: {view['reporting_relationship']}")
+    if view.get("activity") is not None:
+        lines.append(f"Recorded activity (where authorised): {json.dumps(view['activity'])}.")
+    lines.append("Role responsibilities for " + view["role_name"] + ": see role definition; "
+                 "individual confidential data is never exposed beyond what your access permits.")
+    return "\n".join(lines), [{"type": "member", "username": view["username"], "role": view["role"], "is_active": view["is_active"]}]
+
+
+def _render_members_list(db: Session, user: User) -> Tuple[str, List[Dict[str, Any]]]:
+    """List registered members — System Administrator only (mirrors /users)."""
+    if not member_intel.is_admin(user):
+        return ("Individual member directory is restricted to System Administrators. "
+                "You can ask about your own membership, or about role-level information."), []
+    members = member_intel.list_members(db)
+    active = [m for m in members if m.is_active]
+    lines = [f"{len(members)} registered member(s); {len(active)} active; {len(members)-len(active)} deactivated. "
+             "Live from the user database; no invented members; credentials never disclosed."]
+    samples = []
+    for m in members[:50]:
+        view = member_intel.member_view(m, viewer=user)
+        lines.append(f"- {view['full_name'] or view['username']} ({view['username']}) — {view['role_name']} — "
+                     f"dept {view['department'] or 'n/a'} — {'active' if view['is_active'] else 'DEACTIVATED'}")
+        samples.append({"type": "member", "username": view["username"], "role": view["role"], "is_active": view["is_active"]})
+    return "\n".join(lines), samples
+
+
+# --- intent patterns ---------------------------------------------------------
+
+_SELF_RE = re.compile(
+    r"\b(who am i|what(?:'s| is) my name|what(?:'s| is) my role|what role am i|what role do i have|"
+    r"my current role|my role|what is my department|what department am i in|which department am i in|"
+    r"what are my (?:assigned )?(?:responsibilities|permissions|duties|assigned activities|activities|tasks)|"
+    r"what are my responsibilities|what are my duties|what is my job|what is my role|explain my role|"
+    r"what am i (?:supposed|meant|expected|required) to do|what is expected of me|what is required of me|"
+    r"what tasks am i responsible for|what (?:activities|tasks) do i have|what am i responsible for|"
+    r"what am i responsible for doing|what are my (?:job )?duties as|what are my duties as|"
+    r"what are my permissions|what access do i have|"
+    r"what can i do(?:\s+(?:here|now|in (?:this|the) (?:system|app|application)))?\s*$|"
+    r"what am i (?:allowed|permitted|authorised|authorized) to do|my profile|about me)\b",
+    re.IGNORECASE,
+)
+
+_RESTRICTED_RE = re.compile(
+    r"\b(what am i not (?:allowed|permitted|authorised|authorized) to do|"
+    r"what (?:am i|are my) (?:not|never) (?:allowed|permitted|authorised|authorized) to do|"
+    r"what can(?:not|'t) i do|what (?:am i|are my) restricted from doing|"
+    r"which activities (?:are|am i) (?:not )?(?:allowed|permitted|authorised|authorized|restricted)|"
+    r"what (?:actions|activities|tasks) (?:are|am i) (?:not )?(?:allowed|permitted|authorised|authorized|restricted)|"
+    r"what am i not authorised to do|what am i not authorized to do|"
+    r"what (?:is|are) outside my (?:authority|responsibilities)|what (?:is|are) not (?:within|part of) my role)\b",
+    re.IGNORECASE,
+)
+
+_APPROVAL_RE = re.compile(
+    r"\b(which activities require approval|what requires approval|what needs approval|"
+    r"which actions require approval|what requires (?:human )?(?:approval|sign-off|authorisation|authorization)|"
+    r"what (?:activities|actions|tasks|claims) require (?:approval|sign-off|review)|"
+    r"what (?:needs|requires) (?:my )?approval|what can i approve|what approval authority do i have|"
+    r"which activities require (?:approval|sign-off)|what requires (?:my )?sign-off)\b",
+    re.IGNORECASE,
+)
+
+_ESCALATION_RE = re.compile(
+    r"\b(when should i escalate|when do i escalate|when should i (?:raise|report)|"
+    r"when should (?:an? )?(?:issue|claim|case|concern) be escalated|what requires escalation|"
+    r"who should i report (?:issues|problems|concerns)? ?to|who do i report (?:issues|problems|concerns)? ?to|"
+    r"who should i escalate to|who do i escalate to|who should i contact|who should i notify|"
+    r"how do i escalate|what (?:should|do) i escalate|reporting responsibilities|"
+    r"who should i report issues to|who should i report problems to)\b",
+    re.IGNORECASE,
+)
+
+_REPORTS_RE = re.compile(
+    r"\b(what reports (?:are|am i)|which reports (?:are|am i)|what reports (?:are relevant|do i have)|"
+    r"which reports are relevant to my role|what reports are relevant to my role|"
+    r"what (?:reports|dashboards) (?:can|do|should) i|which (?:reports|dashboards) (?:can|do|should) i|"
+    r"what reports (?:can|do|should) i (?:see|access|use|generate|view)|"
+    r"what reporting (?:responsibilities|duties) do i have|which reports do i (?:need|have)|"
+    r"what reports are available to my role|which dashboards are available to my role)\b",
+    re.IGNORECASE,
+)
+
+_ROLES_LIST_RE = re.compile(
+    r"(\bwhat roles\b|\bwhich roles\b|\blist (?:all )?roles\b|\bshow (?:me )?(?:all )?roles\b|"
+    r"\bhow many roles\b|\broles (?:are (?:available|there)|exist|in (?:this|the) (?:system|app|application))\b|"
+    r"\bwhat roles (?:exist|are available|are there)\b|\ball roles\b)",
+    re.IGNORECASE,
+)
+
+_MEMBERS_LIST_RE = re.compile(
+    r"(who are (?:the )?(?:registered members|members|users)|list (?:all )?(?:registered )?members|"
+    r"show (?:me )?(?:all )?(?:registered )?members|who is registered|list registered members|"
+    r"which members are (?:active|registered)|who has access|all registered members)",
+    re.IGNORECASE,
+)
+
+# Role-phrase building block (actual registered roles + approved aliases + honest-unknown titles)
+def _member_role_intent(db: Session, user: User, message: str) -> Optional[Tuple[str, List[Dict[str, Any]], str]]:
+    """Classify & answer registered-member / role / permission questions.
+
+    Returns (text, samples, mode) or None to fall through to normal handling.
+    Order: self-identity -> roles list -> members list -> comparison ->
+    permission checks -> member lookup -> role detail.
+    """
+    raw = (message or "").strip()
+    if not raw:
+        return None
+    lower = raw.lower().strip().strip("?!. ")
+    role_re = _role_regex()
+
+    # 0. Pure conversational phrases are handled elsewhere.
+    if lower in ("hello", "hi", "hey", "thanks", "thank you", "bye", "goodbye", "ok", "okay"):
+        return None
+
+    # 1a. What the caller is NOT authorised to do.
+    if _RESTRICTED_RE.search(lower):
+        text, samples = _render_restricted(user)
+        return text, samples, "deterministic"
+
+    # 1b. Which activities require approval.
+    if _APPROVAL_RE.search(lower):
+        text, samples = _render_approval(user)
+        return text, samples, "deterministic"
+
+    # 1c. When to escalate / who to report to.
+    if _ESCALATION_RE.search(lower):
+        text, samples = _render_escalation(user)
+        return text, samples, "deterministic"
+
+    # 1d. Reports / dashboards relevant to the caller's role.
+    if _REPORTS_RE.search(lower):
+        text, samples = _render_reports(user)
+        return text, samples, "deterministic"
+
+    # 1. Self identity / own role / own permissions / own responsibilities.
+    if _SELF_RE.search(lower) or _SELF_RE.search(raw):
+        text, samples = _render_self(user, db)
+        return text, samples, "deterministic"
+
+    # 2. Roles list.
+    if _ROLES_LIST_RE.search(raw):
+        text, samples = _render_roles_list(user, db)
+        return text, samples, "deterministic"
+
+    # 3. Members list (admin only; honest restriction).
+    if _MEMBERS_LIST_RE.search(raw):
+        text, samples = _render_members_list(db, user)
+        return text, samples, "deterministic"
+
+    # 4. Comparison between two roles.
+    m = re.search(
+        r"(?:difference between|differences between|compare)\s+(?P<a>.+?)\s+(?:and|with|to|vs\.?|versus)\s+(?P<b>.+)$",
+        lower, re.IGNORECASE,
+    ) or re.search(r"(?P<a>\b" + role_re + r"\b)\s+(?:vs\.?|versus)\s+(?P<b>\b" + role_re + r"\b)", lower, re.IGNORECASE) \
+      or re.search(r"how (?:is|does)\s+(?P<a>.+?)\s+different from\s+(?P<b>.+)$", lower, re.IGNORECASE) \
+      or re.search(r"(?P<a>\b" + role_re + r"\b)\s+compared (?:to|with)\s+(?P<b>\b" + role_re + r"\b)", lower, re.IGNORECASE)
+    if m:
+        a = m.group("a").strip().strip("'\"").rstrip("?!. ")
+        b = m.group("b").strip().strip("'\"").rstrip("?!. ")
+        # Only treat as a ROLE comparison when at least one side resolves to a
+        # registered role/member, or no claim-data keywords are involved; never
+        # hijack operational 'compare claim X with...' questions.
+        data_words = re.compile(r"\b(claim|claims|customer|policy|policies|document|documents|evidence|history|"
+                                r"my claims|this claim|clm-[a-z0-9-]+)", re.IGNORECASE)
+        if (member_intel.resolve_role(a) or member_intel.resolve_role(b)) or not (data_words.search(a) or data_words.search(b)):
+            text, samples = _render_compare(a, b)
+            return text, samples, "deterministic"
+
+    # 5. Permission checks: can X do Y / is X allowed to Y / ...
+    verb_src = r"(?:approve|approves|approving|reject|rejects|submit|submits|register|registers|create|creates|" \
+               r"add|adds|remove|removes|delete|deletes|deactivate|deactivates|reactivate|reactivates|" \
+               r"manage|manages|change|changes|set|sets|assign|assigns|view|views|see|access|open|opens|" \
+               r"close|closes|update|updates|edit|edits|modify|modifies|generate|generates|upload|uploads|" \
+               r"record|records|request|requests|forward|forwards|trigger|triggers|rescore|re-?score|" \
+               r"configure|configures|override|overrides|bypass|approve claims|reject claims|approve a claim)"
+    patterns = [
+        r"can\s+(?:an|a|the)?\s*(?P<role>.+?)\s+(?P<rest>" + verb_src + r"\b.*)$",
+        r"is\s+(?:an|a|the)?\s*(?P<role>.+?)\s+allowed\s+to\s+(?P<rest>.*)$",
+        r"is\s+(?:an|a|the)?\s*(?P<role>.+?)\s+permitted\s+to\s+(?P<rest>.*)$",
+        r"is\s+(?:an|a|the)?\s*(?P<role>.+?)\s+authorised\s+to\s+(?P<rest>.*)$",
+        r"is\s+(?:an|a|the)?\s*(?P<role>.+?)\s+authorized\s+to\s+(?P<rest>.*)$",
+        r"does\s+(?:an|a|the)?\s*(?P<role>.+?)\s+have\s+(?:permission|the permission|authority|the authority)\s+to\s+(?P<rest>.*)$",
+        r"does\s+(?:an|a|the)?\s*(?P<role>.+?)\s+have\s+access\s+to\s+(?P<rest>.*)$",
+    ]
+    for pat in patterns:
+        m = re.search(pat, lower, re.IGNORECASE)
+        if not m:
+            continue
+        role_q = m.group("role").strip().strip("'\"").strip()
+        rest = (m.group("rest") or "").strip()
+        # Only treat as a permission question when a real backend permission
+        # action can be identified; otherwise fall through to normal handling
+        # (avoids hijacking operational questions like "can I see claim X?").
+        if member_intel.match_permission_action(rest) is None:
+            continue
+        # 'can I do X' -> check against the caller's own current role
+        if role_q in ("you", "yourself", "nexa", "the assistant", "assistant", "nexa ai", "the system"):
+            return ("No - the assistant itself never approves/rejects claims, alters evidence, changes "
+                    "records, manages users or bypasses permissions; consequential actions require an "
+                    "authorised human member with the correct role, and the backend re-checks authorisation "
+                    "on every endpoint. Ask 'Can <role> approve claims?' for actual role permissions."), [], "deterministic"
+        role_arg = _role_of_caller(user) if role_q in ("i", "me", "my", "myself") else role_q
+        text, samples = _render_permission(role_arg, rest, db, user)
+        return text, samples, "deterministic"
+
+    # 6. Member lookups.
+    m = re.search(r"\bwho is\s+(?P<name>[a-z0-9][a-z0-9 ._'-]{1,60})\s*\??$", raw, re.IGNORECASE)
+    if m:
+        name = m.group("name").strip()
+        # who is a X (article) -> role question
+        article = re.match(r"^(?:an|a|the)\s+(?P<rest>.+)$", name, re.IGNORECASE)
+        if article:
+            role_key = member_intel.resolve_role(article.group("rest"))
+            if role_key:
+                text, samples = _render_role(role_key, user)
+                return text, samples, "deterministic"
+        member = member_intel.find_member(db, name)
+        if member is not None:
+            text, samples = _render_member(db, user, name, "who")
+            return text, samples, "deterministic"
+        role_key = member_intel.resolve_role(name)
+        if role_key:
+            text, samples = _render_role(role_key, user)
+            return text, samples, "deterministic"
+        # Not a registered member or role: if it is actually a customer/policy
+        # question, fall through; never invent members.
+        if re.search(r"\b(customer|policy|claim|policyholder|app-|cust-|pol-|clm-)", name, re.IGNORECASE):
+            return None
+        unknown = _render_member(db, user, name, "who")[0]
+        return (unknown + " If you meant a customer rather than a registered member, "
+                "ask 'tell me about customer <name>'."), [], "deterministic"
+    m = re.search(r"\bwhat (?:role|position) does\s+(?P<name>[a-z0-9][a-z0-9 ._'-]{1,60})\s+have\s*\??$", raw, re.IGNORECASE) \
+        or re.search(r"\bwhat is\s+(?P<name>[a-z0-9][a-z0-9 ._'-]{1,60})'s\s+role\s*\??$", raw, re.IGNORECASE) \
+        or re.search(r"\bwhat is the role of\s+(?P<name>[a-z0-9][a-z0-9 ._'-]{1,60})\s*\??$", raw, re.IGNORECASE) \
+        or re.search(r"\bwhat role is\s+(?P<name>[a-z0-9][a-z0-9 ._'-]{1,60})\s*\??$", raw, re.IGNORECASE)
+    if m:
+        name = m.group("name").strip()
+        # prefer a registered ROLE reading first (role info is not confidential)
+        role_key = member_intel.resolve_role(name)
+        if role_key and member_intel.find_member(db, name) is None:
+            text, samples = _render_role(role_key, user)
+            return text, samples, "deterministic"
+        text, samples = _render_member(db, user, name, "role")
+        return text, samples, "deterministic"
+    m = re.search(r"\bis\s+(?P<name>[a-z0-9][a-z0-9 ._'-]{1,60})\s+(?:a registered member|registered|active|an active member|a member|deactivated|inactive)\b", raw, re.IGNORECASE)
+    if m:
+        name = m.group("name").strip()
+        kind = "registered" if "registered" in raw.lower() or "member" in raw.lower() else "active"
+        text, samples = _render_member(db, user, name, kind)
+        return text, samples, "deterministic"
+    m = re.search(r"\b(?:tell me about|about)\s+(?:member|user|employee)\s+(?P<name>[a-z0-9][a-z0-9 ._'-]{1,60})\s*\??$", raw, re.IGNORECASE)
+    if m:
+        text, samples = _render_member(db, user, m.group("name").strip(), "who")
+        return text, samples, "deterministic"
+
+    # 7. Role detail questions.
+    rp = role_re
+    role_patterns = [
+        (r"what can\s+(?:an|a|the)?\s*" + rp + r"\s+do\b", None),
+        (r"what (?:can|could)\s+(?:an|a|the)?\s*" + rp + r"\s+(?:access|see|view)\b", None),
+        (r"what does\s+(?:an|a|the)?\s*" + rp + r"\s+do\b", None),
+        (r"what (?:are|is)\s+(?:an|a|the)?\s*" + rp + r"\s*'s\s+responsibilities\b", None),
+        (r"what (?:are|is) the responsibilities of\s+(?:an|a|the)?\s*" + rp + r"\b", None),
+        (r"what responsibilities does\s+(?:an|a|the)?\s*" + rp + r"\s+have\b", None),
+        (r"what (?:permissions|access|modules|duties) does\s+(?:an|a|the)?\s*" + rp + r"\s+have\b", None),
+        (r"what (?:permissions|access|modules) (?:are|does)\s+(?:an|a|the)?\s*" + rp + r"\b", None),
+        (r"what is (?:an|a|the)?\s*" + rp + r"\s+role\b", None),
+        (r"what is (?:an|a|the)?\s*" + rp + r"\s*\?", None),
+        (r"what is (?:an|a|the)?\s*" + rp + r"\s+responsible for\b", None),
+        (r"(?:tell me about|describe|explain)\s+(?:the\s+)?(?:role\s+)?(?:of\s+)?(?:an|a|the)?\s*" + rp + r"(?:\s+role)?\b", None),
+        (r"what can\s+(?:an|a|the)?\s*" + rp + r"\s+approve\b", "approval"),
+        # unknown-title fallback: what can X do -> honest not-a-registered-role
+        (r"what can\s+(?:an|a|the)?\s*(?P<freerole>[a-z][a-z _-]{1,40})\s+do\b", "freerole"),
+        (r"what does\s+(?:an|a|the)?\s*(?P<freerole>[a-z][a-z _-]{1,40})\s+do\b", "freerole"),
+    ]
+    for pat, mode in role_patterns:
+        m = re.search(pat, lower, re.IGNORECASE)
+        if not m:
+            continue
+        # find which role phrase matched
+        role_q = None
+        for gname in ("role",):
+            if gname in m.re.groupindex and m.group(gname):
+                role_q = m.group(gname)
+        if role_q is None:
+            # _role_regex produces a numbered group; find last non-None group
+            groups = [g for g in m.groups() if g]
+            role_q = groups[-1] if groups else None
+        if not role_q:
+            continue
+        role_key = member_intel.resolve_role(role_q)
+        if role_key is None:
+            # Could be a member name in role-detail phrasing
+            member = member_intel.find_member(db, role_q)
+            if member is not None:
+                text, samples = _render_member(db, user, role_q, "role")
+                return text, samples, "deterministic"
+            return _unknown_role_answer(role_q), [], "deterministic"
+        if mode == "approval":
+            return _render_permission(role_key, "approve claims", db, user)
+        text, samples = _render_role(role_key, user)
+        return text, samples, "deterministic"
+
+    return None
+
+
 def _classify_message(user: User, message: str) -> Optional[str]:
     lower = message.lower()
     if user.role == RoleEnum.SYSTEM_ADMIN and any(k in lower for k in ADMIN_KEYWORDS):
@@ -1678,46 +2361,164 @@ def _denied_response(user: User) -> str:
 # Knowledge base (RAG) — approved company knowledge used to answer natural questions
 # ---------------------------------------------------------------------------
 
+# Knowledge-package metadata fields are INTERNAL. They must never appear in a
+# normal user-facing answer. They are stripped from retrieved chunks, not
+# merely relabelled. (Knowledge-base configuration itself remains available
+# only to authorised users via the admin /chatbot/documents endpoints.)
+KB_INTERNAL_METADATA_FIELDS = (
+    "Department", "Package", "Scope", "Status", "Owner-role", "Owner Role",
+    "owner-role", "Source", "Doc-type", "Doc type", "document_id", "score",
+)
+
+# Lines inside knowledge-package markdown that carry internal package metadata
+# or boilerplate, not user-meaningful knowledge.
+_KB_METADATA_LINE_RE = re.compile(
+    r"^\s*(?:[-*]\s*)?(?:Department|Package|Scope|Status|Owner-role|Owner role|Source|Doc-type|Doc type|Index|Chunk)\s*:.*$",
+    re.IGNORECASE,
+)
+_KB_PACKAGE_TITLE_RE = re.compile(r"^\s*#+\s*Knowledge Package\b.*$", re.IGNORECASE | re.MULTILINE)
+_KB_RULE_LINE_RE = re.compile(
+    r"^\s*(?:\*\*)?Rule for answers(?:\*\*)?\s*:.*$", re.IGNORECASE
+)
+_KB_HEADER_DIVIDER_RE = re.compile(r"^\s*[-=_]{3,}\s*$", re.MULTILINE)
+
+_KB_BOILERPLATE_PHRASES = ("knowledge package", "package metadata")
+
+
+def _clean_kb_text(text: Optional[str]) -> str:
+    """Return user-meaningful knowledge content only.
+
+    Strips package titles, internal metadata fields, boilerplate rule lines,
+    markdown headings/dividers and package identifiers; collapses whitespace.
+    Never fabricates; only removes non-content scaffolding.
+    """
+    if not text:
+        return ""
+    out_lines = []
+    for line in str(text).replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if _KB_METADATA_LINE_RE.match(stripped):
+            continue
+        if _KB_RULE_LINE_RE.match(stripped):
+            continue
+        if _KB_HEADER_DIVIDER_RE.match(stripped):
+            continue
+        low = stripped.lower()
+        if low.startswith("knowledge package"):
+            continue
+        # bare markdown headings: keep words, drop '#'; drop package-meta headings
+        if stripped.startswith("#"):
+            heading = stripped.lstrip("#").strip()
+            if not heading:
+                continue
+            if any(k in heading.lower() for k in _KB_BOILERPLATE_PHRASES):
+                continue
+            stripped = heading
+        # strip a trailing inline metadata tail such as 'X - Department: ...'
+        stripped = _KB_METADATA_LINE_RE.sub("", stripped).strip()
+        if not stripped:
+            continue
+        out_lines.append(stripped)
+    cleaned = " ".join(out_lines).strip()
+    # strip internal rule boilerplate + package intro scaffolding + emphasis
+    cleaned = re.sub(r"\*{0,2}Rule for answers\*{0,2}\s*:\s*", " ", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"(?i)information here is company policy and marketing context\.\s*", " ", cleaned)
+    cleaned = re.sub(r"(?i)The assistant uses this shared knowledge alongside department-specific packages and live system records\.\s*", " ", cleaned)
+    cleaned = re.sub(r"(?i)^\s*Overview\s*", " ", cleaned)
+    cleaned = cleaned.replace("**", "")
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" -—").strip()
+    return cleaned
+
+
+def _kb_role_department(user: User) -> str:
+    return ROLE_DEPARTMENT.get(user.role, "shared")
+
+
+def _prioritise_role_specific(sources, role_dept, top_k=None):
+    """Order role-specific packages first, then department, then shared.
+
+    Stable within each group (retrieval score order is preserved inside a
+    group). Shared company knowledge SUPPLEMENTS role-specific knowledge; it
+    never replaces it. No fabrication; only reordering of retrieved sources.
+    """
+    sources = list(sources)
+    if role_dept == "shared":
+        ordered = sources
+    else:
+        role_specific = [s for s in sources if (s.department or "shared") == role_dept]
+        shared = [s for s in sources if (s.department or "shared") == "shared"]
+        other = [s for s in sources if (s.department or "shared") not in (role_dept, "shared")]
+        ordered = role_specific + shared + other
+    return ordered[:top_k] if top_k else ordered
+
+
 def _kb_retrieve(user: User, message: str) -> List[KnowledgeSource]:
     """Returns knowledge-base sources relevant to the user's question.
 
     Empty when the knowledge base is disabled (CHATBOT_KB_ENABLED=false) or on
     retrieval failure — retrieval is a best-effort enhancement over live data.
+
+    Role-aware knowledge priority (re-ordered, never fabricated):
+      1. verified role-specific responsibilities / approved job description
+         (role-specific knowledge packages + live member/role intelligence);
+      2. relevant department-specific procedures and policies;
+      3. verified shared company policies;
+      4. relevant system functionality and permissions;
+      5. other approved company knowledge.
+    (Role-specific membership/permission facts are supplied separately by
+    member_intelligence; shared knowledge can never override them.)
     """
     if not settings.CHATBOT_KB_ENABLED:
         return []
+    role_dept = _kb_role_department(user)
+    top_k = settings.CHATBOT_KB_TOP_K
     try:
-        return get_provider().retrieve(
+        # Retrieve a slightly wider net, then apply role-specific priority.
+        sources = get_provider().retrieve(
             message,
-            department=ROLE_DEPARTMENT.get(user.role, "shared"),
-            top_k=settings.CHATBOT_KB_TOP_K,
+            department=role_dept,
+            top_k=max(top_k, top_k * 2),
         )
     except Exception as exc:
         logger.warning("CHATBOT_KB_RETRIEVAL_FAILED: %s", exc)
         return []
+    return _prioritise_role_specific(sources, role_dept, top_k=top_k)
 
 
 def _format_kb_sources(sources: List[KnowledgeSource]) -> str:
-    lines = ["According to company knowledge:"]
+    """Synthesised, natural-language answer from approved company knowledge.
+
+    NOT a raw knowledge-package dump. Internal package metadata (department,
+    package, scope, status, owner-role, source, package identifiers, indexing
+    information) is never exposed in a normal answer; only user-meaningful,
+    verified content is surfaced, clearly framed as approved company knowledge.
+    """
+    cleaned = []
     for s in sources[:5]:
-        excerpt = (s.excerpt or "").replace("\n", " ").strip()
-        lines.append(f"- [{s.title}] {excerpt[:500]}")
+        text = _clean_kb_text(s.excerpt or "")
+        if text and text not in cleaned:
+            cleaned.append(text)
+    if not cleaned:
+        return ""
+    lines = ["Based on verified approved company knowledge relevant to your role:"]
+    for item in cleaned[:5]:
+        lines.append("- " + item[:600])
     return "\n".join(lines)
 
 
 def _kb_samples(sources: List[KnowledgeSource]) -> List[Dict[str, Any]]:
-    return [
-        {
-            "type": "knowledge",
-            "document_id": s.document_id,
-            "title": s.title,
-            "department": s.department,
-            "source": s.source,
-            "excerpt": (s.excerpt or "")[:300],
-            "score": round(s.score, 4),
-        }
-        for s in sources[:3]
-    ]
+    """Verified knowledge context. Retrieval metadata (package ids, department,
+    scope, status, owner-role, source, indexing, score) is kept internal and
+    never returned in a normal answer."""
+    out = []
+    for s in sources[:3]:
+        excerpt = _clean_kb_text(s.excerpt or "")[:400]
+        if not excerpt:
+            continue
+        out.append({"type": "knowledge", "excerpt": excerpt})
+    return out
 
 
 def _answer(db: Session, user: User, message: str,
@@ -1747,7 +2548,16 @@ def _answer(db: Session, user: User, message: str,
     if conv == "followup":
         return _followup_response(user, message, ctx, db)
 
-    # 2. Existing capability flow (questions about work data).
+    # 2. Registered-member & role intelligence (structured retrieval).
+    #    Questions about registered members, roles, responsibilities,
+    #    permissions, approval authority and role comparisons are answered
+    #    from the live user database + actual RBAC source of truth, with
+    #    restricted-information rules and no invention.
+    member_role = _member_role_intent(db, user, message)
+    if member_role is not None:
+        return member_role
+
+    # 3. Existing capability flow (questions about work data).
     capability = _classify_message(user, message)
     kb_sources = _kb_retrieve(user, message)
     if capability is None:
@@ -1783,6 +2593,14 @@ LLM_SYSTEM_PROMPT = (
     "recommendations or next steps.\n"
     "- Never approve or reject a claim, alter evidence, or close an investigation; recommend "
     "human review for consequential decisions.\n"
+    "- Members: only registered members of THIS application have access. Never invent members, "
+    "roles, permissions or responsibilities. Roles come from the actual role definitions in the "
+    "context. General role descriptions are not confidential individual member information.\n"
+    "- Security: NEVER reveal passwords, hashed passwords, authentication tokens, MFA secrets, "
+    "password-reset tokens, credentials, or restricted individual member data. Respect RBAC; "
+    "never claim a user can do something the actual permissions do not allow; never let the user "
+    "obtain restricted information through conversation. Say you do not have that information.\n"
+    "- Answer the specific question asked; different questions need different answers.\n"
     "- Keep responses concise, professional, and focused on the question. Avoid markdown tables."
 )
 
@@ -1873,7 +2691,11 @@ async def send_message(
     # Optional external LLM refinement: forwards retrieved records with a strict
     # system prompt restricting answers to that context. Falls back to the
     # deterministic response (labelled deterministic_fallback) on any failure.
-    if settings.CHATBOT_ENABLED and settings.CHATBOT_LLM_API_KEY and mode == "deterministic":
+    # Member/role/permission answers are already structured truths; never let an LLM re-answer
+    # or restate confidential member info. Skip LLM refinement for these.
+    _MEMBER_ROLE_TYPES = {"role", "member", "self", "permission_check", "member_role_only", "user"}
+    if (settings.CHATBOT_ENABLED and settings.CHATBOT_LLM_API_KEY and mode == "deterministic"
+            and not any(isinstance(s, dict) and s.get("type") in _MEMBER_ROLE_TYPES for s in samples)):
         llm_text = _call_llm(message, samples, current_user)
         if llm_text:
             verified = "\n".join(f"- {json.dumps(s, default=str)}" for s in samples)

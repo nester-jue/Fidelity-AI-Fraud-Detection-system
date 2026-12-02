@@ -6,6 +6,7 @@ packages apply to every role. Seeding is idempotent (matches on source id).
 """
 
 import logging
+import re
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -25,6 +26,33 @@ def _package_title(path: Path) -> str:
         if line.startswith("#"):
             return line.lstrip("#").strip()
     return path.stem.replace("_", " ").title()
+
+
+_METADATA_LINE_RE = re.compile(
+    r"^\s*(?:[-*]\s*)?(?:Department|Package|Scope|Status|Owner-role|Owner role|Source|Doc-type|Doc type)\s*:.*$",
+    re.IGNORECASE,
+)
+_PACKAGE_TITLE_RE = re.compile(r"^\s*#+\s*Knowledge Package.*$", re.IGNORECASE)
+
+
+def _strip_package_metadata(content: str) -> str:
+    """Remove package scaffolding so internal metadata is NOT indexed as
+    knowledge content. Stored `content` is unchanged; only what gets chunked
+    and embedded is cleaned. No knowledge is removed, only metadata."""
+    out = []
+    for line in (content or "").splitlines():
+        s = line.strip()
+        if not s:
+            out.append(line)
+            continue
+        if _METADATA_LINE_RE.match(s):
+            continue
+        if _PACKAGE_TITLE_RE.match(s):
+            continue
+        if s.startswith("#") and "knowledge package" in s.lower():
+            continue
+        out.append(line)
+    return "\n".join(out)
 
 
 def _package_department(path: Path) -> str:
@@ -84,7 +112,7 @@ def seed_knowledge_packages(
                 existing.content = content
                 existing.status = "verified"
                 session.flush()
-                new_chunks = add_chunks(session, existing.id)
+                new_chunks = add_chunks(session, existing.id, text=_strip_package_metadata(content))
                 session.commit()
                 updated += 1
                 logger.info(
@@ -101,7 +129,7 @@ def seed_knowledge_packages(
                 doc_type="package",
                 status="verified",
             )
-            chunks = add_chunks(session, doc.id)
+            chunks = add_chunks(session, doc.id, text=_strip_package_metadata(content))
             session.commit()
             added += 1
             logger.info("Seeded knowledge package %s (doc_id=%s, chunks=%s)", path.name, doc.id, chunks)
